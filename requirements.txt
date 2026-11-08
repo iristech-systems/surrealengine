@@ -1,4 +1,4 @@
-surrealdb[embedded]>=3.0.0b7,<4
+surrealdb[embedded]>=3.0.0,<4
 notebook
 jupyterlab
 blinker

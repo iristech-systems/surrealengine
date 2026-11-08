@@ -3,6 +3,7 @@ from typing import Any, List, Optional, Type, Union
 from surrealdb import RecordID
 
 from .base import Field
+from ..surrealql import _strip_identifier_delimiters
 
 
 class ReferenceField(Field):
@@ -143,13 +144,19 @@ class ReferenceField(Field):
     def _coerce_record_id(value: Any) -> Any:
         """Coerce record-id-like strings to RecordID objects."""
         if isinstance(value, RecordID):
-            return value
+            tb_inner, _ = _strip_identifier_delimiters(str(value.table_name))
+            id_inner = _strip_identifier_delimiters(value.id)[0] if isinstance(value.id, str) else value.id
+            return RecordID(tb_inner, id_inner)
         if isinstance(value, str) and ":" in value:
             table, id_part = value.split(":", 1)
-            return RecordID(table, id_part)
+            tb_inner, _ = _strip_identifier_delimiters(table)
+            id_inner = _strip_identifier_delimiters(id_part)[0] if isinstance(id_part, str) else id_part
+            return RecordID(tb_inner, id_inner)
         if hasattr(value, "table_name") and hasattr(value, "id"):
             try:
-                return RecordID(str(value.table_name), str(value.id))
+                tb_inner, _ = _strip_identifier_delimiters(str(value.table_name))
+                id_inner = _strip_identifier_delimiters(value.id)[0] if isinstance(value.id, str) else value.id
+                return RecordID(tb_inner, id_inner)
             except Exception:
                 return value
         return value

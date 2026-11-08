@@ -19,7 +19,12 @@ from dataclasses import field as dataclass_field, make_dataclass
 from typing import Any, Dict, List, Optional, Type, Union
 from .query import QuerySet, RelationQuerySet, QuerySetDescriptor
 from .fields import Field, RecordIDField, ReferenceField, DictField
-from .connection import ConnectionRegistry, _is_embedded_url
+from .surrealql import (
+    escape_identifier,
+    escape_record_id_str,
+    _strip_identifier_delimiters,
+)
+from .connection import ConnectionRegistry
 from .context import get_active_connection
 from .exceptions import ValidationError
 from surrealdb import RecordID
@@ -196,6 +201,18 @@ def serialize_http_safe(value: Any):
         from surrealdb import RecordID
 
         if isinstance(value, RecordID):
+            from .surrealql import _strip_identifier_delimiters
+
+            tb = str(value.table_name)
+            id_v = value.id
+            tb_inner, _ = _strip_identifier_delimiters(tb)
+            id_inner = (
+                _strip_identifier_delimiters(id_v)[0]
+                if isinstance(id_v, str)
+                else id_v
+            )
+            if tb_inner != tb or id_inner != id_v:
+                return RecordID(tb_inner, id_inner)
             return value
     except ImportError:
         pass
@@ -217,7 +234,21 @@ def serialize_db_safe(value: Any) -> Any:
     try:
         from surrealdb import Datetime, RecordID
 
-        if isinstance(value, (Datetime, RecordID)):
+        if isinstance(value, RecordID):
+            from .surrealql import _strip_identifier_delimiters
+
+            tb = str(value.table_name)
+            id_v = value.id
+            tb_inner, _ = _strip_identifier_delimiters(tb)
+            id_inner = (
+                _strip_identifier_delimiters(id_v)[0]
+                if isinstance(id_v, str)
+                else id_v
+            )
+            if tb_inner != tb or id_inner != id_v:
+                return RecordID(tb_inner, id_inner)
+            return value
+        if isinstance(value, Datetime):
             return value
     except ImportError:
         pass
@@ -516,6 +547,26 @@ class RelationshipAccessor:
         proxy = CallableRelationship(qs, name)
         self._cache[name] = proxy
         return proxy
+
+
+def _is_connection_obj(val: Any) -> bool:
+    return val is not None and (
+        hasattr(val, "client") or hasattr(val, "is_async") or hasattr(val, "execute")
+    )
+
+
+class _DocumentActionMethod:
+    """Descriptor enabling methods to be invoked on both classes and instances."""
+
+    def __init__(self, func):
+        self.func = func
+        self.__doc__ = func.__doc__
+        self.__name__ = func.__name__
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return lambda *args, **kwargs: self.func(owner, None, *args, **kwargs)
+        return lambda *args, **kwargs: self.func(owner, instance, *args, **kwargs)
 
 
 class Document(metaclass=DocumentMetaclass):
@@ -1069,10 +1120,12 @@ class Document(metaclass=DocumentMetaclass):
 
         # If data is a dictionary, update with database values
         if isinstance(data, dict):
+            mapped_db_fields = set()
             # First, handle fields with db_field mapping
             for field_name, field in instance._fields.items():
                 db_field = field.db_field or field_name
                 if db_field in data:
+                    mapped_db_fields.add(db_field)
                     # Pass the dereference parameter to from_db if the field supports it
                     if (
                         hasattr(field, "from_db")
@@ -1085,7 +1138,8 @@ class Document(metaclass=DocumentMetaclass):
                         instance._data[field_name] = field.from_db(data[db_field])
 
             # Then, handle fields without db_field mapping (for backward compatibility)
-            # and extra fields if strict mode is disabled
+            # and extra fields (such as computed/traversal projection aliases or
+            # schemaless fields) returned by the database.
             for key, value in data.items():
                 if key in instance._fields:
                     field = instance._fields[key]
@@ -1099,8 +1153,7 @@ class Document(metaclass=DocumentMetaclass):
                         )
                     else:
                         instance._data[key] = field.from_db(value)
-                elif not instance._meta.get("strict", True):
-                    # In non-strict mode, store unknown fields directly
+                elif key not in mapped_db_fields:
                     instance._data[key] = value
         # If data is a RecordID or string, set it as the ID
         elif isinstance(data, (RecordID, str)):
@@ -1172,7 +1225,11 @@ class Document(metaclass=DocumentMetaclass):
 
         try:
             # Use FETCH with a WHERE clause instead of selecting from specific record
-            fetch_query = f"SELECT * FROM {self.__class__._get_collection_name()} WHERE id = {self.id} FETCH {', '.join(fetch_fields)}"
+            fetch_query = (
+                f"SELECT * FROM {escape_identifier(self.__class__._get_collection_name())}"
+                f" WHERE id = {escape_record_id_str(self.id)}"
+                f" FETCH {', '.join(escape_identifier(f) for f in fetch_fields)}"
+            )
             result = await connection.client.query(fetch_query)
             if result and result[0]:
                 # Update this document with fetched data
@@ -1260,7 +1317,11 @@ class Document(metaclass=DocumentMetaclass):
 
         try:
             # Use FETCH with a WHERE clause instead of selecting from specific record
-            fetch_query = f"SELECT * FROM {self.__class__._get_collection_name()} WHERE id = {self.id} FETCH {', '.join(fetch_fields)}"
+            fetch_query = (
+                f"SELECT * FROM {escape_identifier(self.__class__._get_collection_name())}"
+                f" WHERE id = {escape_record_id_str(self.id)}"
+                f" FETCH {', '.join(escape_identifier(f) for f in fetch_fields)}"
+            )
             result = connection.client.query(fetch_query)
             if result and result[0]:
                 # Update this document with fetched data
@@ -1396,7 +1457,10 @@ class Document(metaclass=DocumentMetaclass):
                 record_id = f"{cls._get_collection_name()}:{id}"
 
             try:
-                fetch_query = f"SELECT * FROM {record_id} FETCH {', '.join(fetch_fields)}"
+                fetch_query = (
+                    f"SELECT * FROM {escape_record_id_str(record_id)}"
+                    f" FETCH {', '.join(escape_identifier(f) for f in fetch_fields)}"
+                )
                 result = await connection.client.query(fetch_query)
                 if not result or not result[0]:
                     from .exceptions import DoesNotExist
@@ -1483,7 +1547,10 @@ class Document(metaclass=DocumentMetaclass):
                 record_id = f"{cls._get_collection_name()}:{id}"
 
             try:
-                fetch_query = f"SELECT * FROM {record_id} FETCH {', '.join(fetch_fields)}"
+                fetch_query = (
+                    f"SELECT * FROM {escape_record_id_str(record_id)}"
+                    f" FETCH {', '.join(escape_identifier(f) for f in fetch_fields)}"
+                )
                 result = connection.client.query(fetch_query)
                 if not result or not result[0]:
                     from .exceptions import DoesNotExist
@@ -1513,6 +1580,98 @@ class Document(metaclass=DocumentMetaclass):
         if dereference and dereference_depth > 1 and document:
             document.resolve_references_sync(depth=dereference_depth)
         return document
+
+    @_DocumentActionMethod
+    def partial_update(
+        cls_or_self,
+        instance: Optional["Document"],
+        *args: Any,
+        **kwargs: Any,
+    ) -> Union[Any, Any]:
+        """Perform a targeted partial update on a single record (polyglot).
+
+        Supports:
+        - Instance call: ``await doc.partial_update(conn, set_fields={...})``
+        - Instance call: ``await doc.partial_update(set_fields={...})``
+        - Class call: ``await Model.partial_update(record_id, data, connection=conn)``
+        """
+        owner = cls_or_self if instance is None else instance.__class__
+        conn = kwargs.pop("connection", None)
+        record_id = None
+        data = None
+
+        if instance is not None:
+            record_id = instance.id
+            if args and _is_connection_obj(args[0]):
+                conn = args[0]
+                args = args[1:]
+            if args:
+                data = args[0]
+                args = args[1:]
+        else:
+            if args and _is_connection_obj(args[0]):
+                conn = args[0]
+                args = args[1:]
+            if args:
+                record_id = args[0]
+                args = args[1:]
+            if args:
+                data = args[0]
+                args = args[1:]
+
+        target_conn = conn or get_active_connection(async_mode=None)
+        qs = owner.objects.using(target_conn) if target_conn is not None else owner.objects
+        if target_conn is not None and not target_conn.is_async():
+            return qs.partial_update_sync(
+                record_id,
+                data,
+                **kwargs,
+            )
+        return qs.partial_update(
+            record_id,
+            data,
+            **kwargs,
+        )
+
+    @_DocumentActionMethod
+    def partial_update_sync(
+        cls_or_self,
+        instance: Optional["Document"],
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """Perform a targeted partial update on a single record synchronously."""
+        owner = cls_or_self if instance is None else instance.__class__
+        conn = kwargs.pop("connection", None)
+        record_id = None
+        data = None
+
+        if instance is not None:
+            record_id = instance.id
+            if args and _is_connection_obj(args[0]):
+                conn = args[0]
+                args = args[1:]
+            if args:
+                data = args[0]
+                args = args[1:]
+        else:
+            if args and _is_connection_obj(args[0]):
+                conn = args[0]
+                args = args[1:]
+            if args:
+                record_id = args[0]
+                args = args[1:]
+            if args:
+                data = args[0]
+                args = args[1:]
+
+        target_conn = conn or ConnectionRegistry.get_default_connection(async_mode=False)
+        qs = owner.objects.using(target_conn)
+        return qs.partial_update_sync(
+            record_id,
+            data,
+            **kwargs,
+        )
 
     def update(
         self, connection: Optional[Any] = None, **kwargs
@@ -1567,7 +1726,16 @@ class Document(metaclass=DocumentMetaclass):
         data = serialize_http_safe(data)
 
         # Use merge for partial update (SDK 3.x: update().merge())
-        result = await connection.client.update(self.id).merge(data)
+        try:
+            result = await connection.client.update(self.id).merge(data)
+        except Exception as exc:
+            if NotFoundError is not None and isinstance(exc, NotFoundError):
+                from .exceptions import DoesNotExist
+
+                raise DoesNotExist(
+                    f"Document with ID {self.id} does not exist."
+                ) from exc
+            raise
 
         # Update the current instance with the returned data
         if result:
@@ -1631,7 +1799,16 @@ class Document(metaclass=DocumentMetaclass):
         data = serialize_http_safe(data)
 
         # Use merge for partial update (SDK 3.x: update().merge())
-        result = connection.client.update(self.id).merge(data)
+        try:
+            result = connection.client.update(self.id).merge(data)
+        except Exception as exc:
+            if NotFoundError is not None and isinstance(exc, NotFoundError):
+                from .exceptions import DoesNotExist
+
+                raise DoesNotExist(
+                    f"Document with ID {self.id} does not exist."
+                ) from exc
+            raise
 
         # Update the current instance with the returned data
         if result:
@@ -1754,7 +1931,19 @@ class Document(metaclass=DocumentMetaclass):
 
         # If id was pre-assigned (e.g. from sequence), create at that specific record
         if self.id:
-            result = await connection.client.upsert(self._data["id"], safe_data)
+            raw_id = safe_data.get("id") or self._data.get("id")
+            if isinstance(raw_id, RecordID):
+                tb_inner, _ = _strip_identifier_delimiters(str(raw_id.table_name))
+                id_inner = _strip_identifier_delimiters(raw_id.id)[0] if isinstance(raw_id.id, str) else raw_id.id
+                record_target = RecordID(tb_inner, id_inner)
+            elif isinstance(raw_id, str) and ":" in raw_id:
+                tb, id_val = raw_id.split(":", 1)
+                tb_inner, _ = _strip_identifier_delimiters(tb)
+                id_inner = _strip_identifier_delimiters(id_val)[0] if isinstance(id_val, str) else id_val
+                record_target = RecordID(tb_inner, id_inner)
+            else:
+                record_target = raw_id
+            result = await connection.client.upsert(record_target, safe_data)
         else:
             result = await connection.client.create(
                 self._get_collection_name(), safe_data
@@ -1886,7 +2075,19 @@ class Document(metaclass=DocumentMetaclass):
 
         # If id was pre-assigned (e.g. from sequence), create at that specific record
         if self.id:
-            result = connection.client.upsert(self._data["id"], data)
+            raw_id = data.get("id") or self._data.get("id")
+            if isinstance(raw_id, RecordID):
+                tb_inner, _ = _strip_identifier_delimiters(str(raw_id.table_name))
+                id_inner = _strip_identifier_delimiters(raw_id.id)[0] if isinstance(raw_id.id, str) else raw_id.id
+                record_target = RecordID(tb_inner, id_inner)
+            elif isinstance(raw_id, str) and ":" in raw_id:
+                tb, id_val = raw_id.split(":", 1)
+                tb_inner, _ = _strip_identifier_delimiters(tb)
+                id_inner = _strip_identifier_delimiters(id_val)[0] if isinstance(id_val, str) else id_val
+                record_target = RecordID(tb_inner, id_inner)
+            else:
+                record_target = raw_id
+            result = connection.client.upsert(record_target, data)
         else:
             result = connection.client.create(self._get_collection_name(), data)
 
@@ -2057,7 +2258,7 @@ class Document(metaclass=DocumentMetaclass):
         if fetch_fields:
             fetch_clause = ", ".join(fetch_fields)
             raw = await connection.client.query(
-                f"SELECT * FROM {self.id} FETCH {fetch_clause}"
+                f"SELECT * FROM {escape_record_id_str(self.id)} FETCH {fetch_clause}"
             )
             # query() returns a list of result rows
             if raw and isinstance(raw, list):
@@ -2117,7 +2318,7 @@ class Document(metaclass=DocumentMetaclass):
         if fetch_fields:
             fetch_clause = ", ".join(fetch_fields)
             raw = connection.client.query(
-                f"SELECT * FROM {self.id} FETCH {fetch_clause}"
+                f"SELECT * FROM {escape_record_id_str(self.id)} FETCH {fetch_clause}"
             )
             if raw and isinstance(raw, list):
                 doc = (
@@ -2727,21 +2928,29 @@ class Document(metaclass=DocumentMetaclass):
         if not self.id:
             raise ValueError(f"Cannot traverse from unsaved {self.__class__.__name__}")
 
-        start_id = f"{self.__class__._get_collection_name()}:{self.id}"
+        from .surrealql import escape_literal, resolve_record_target
+
+        escaped_start = resolve_record_target(
+            self, table=self.__class__._get_collection_name()
+        )
 
         if target_document:
             end_collection = target_document._get_collection_name()
-            query = f"SELECT * FROM {end_collection} WHERE {path_spec}{start_id}"
+            query = (
+                f"SELECT * FROM {escape_identifier(str(end_collection))} WHERE "
+                f"{path_spec}{escaped_start}"
+            )
         else:
-            query = f"SELECT {path_spec} as path FROM {start_id}"
+            query = f"SELECT {path_spec} as path FROM {escaped_start}"
 
         # Add additional filters if provided
         if filters:
             conditions = []
             for field, value in filters.items():
-                from .surrealql import escape_literal
-
-                conditions.append(f"{field} = {escape_literal(value)}")
+                allow_rid = field in ("id", "in", "out")
+                conditions.append(
+                    f"{escape_identifier(str(field))} = {escape_literal(value, allow_record_id_str=allow_rid)}"
+                )
 
             if target_document:
                 query += f" AND {' AND '.join(conditions)}"
@@ -2792,21 +3001,29 @@ class Document(metaclass=DocumentMetaclass):
         if not self.id:
             raise ValueError(f"Cannot traverse from unsaved {self.__class__.__name__}")
 
-        start_id = f"{self.__class__._get_collection_name()}:{self.id}"
+        from .surrealql import escape_literal, resolve_record_target
+
+        escaped_start = resolve_record_target(
+            self, table=self.__class__._get_collection_name()
+        )
 
         if target_document:
             end_collection = target_document._get_collection_name()
-            query = f"SELECT * FROM {end_collection} WHERE {path_spec}{start_id}"
+            query = (
+                f"SELECT * FROM {escape_identifier(str(end_collection))} WHERE "
+                f"{path_spec}{escaped_start}"
+            )
         else:
-            query = f"SELECT {path_spec} as path FROM {start_id}"
+            query = f"SELECT {path_spec} as path FROM {escaped_start}"
 
         # Add additional filters if provided
         if filters:
             conditions = []
             for field, value in filters.items():
-                from .surrealql import escape_literal
-
-                conditions.append(f"{field} = {escape_literal(value)}")
+                allow_rid = field in ("id", "in", "out")
+                conditions.append(
+                    f"{escape_identifier(str(field))} = {escape_literal(value, allow_record_id_str=allow_rid)}"
+                )
 
             if target_document:
                 query += f" AND {' AND '.join(conditions)}"
@@ -2825,6 +3042,62 @@ class Document(metaclass=DocumentMetaclass):
         else:
             # Return raw path results
             return result[0]
+
+    def traverse_from(
+        self,
+        *hops: Any,
+        path: Optional[str] = None,
+        direction: str = "out",
+        target_model: Optional[Type] = None,
+        connection: Optional[Any] = None,
+    ) -> Any:
+        """Build a QuerySet traversing from this saved document across arrow hops."""
+        if not self.id:
+            raise ValueError(f"Cannot traverse from unsaved {self.__class__.__name__}")
+        from .query.base import QuerySet
+
+        if hops and _is_connection_obj(hops[0]):
+            connection = hops[0]
+            hops = hops[1:]
+
+        target_cls = target_model or self.__class__
+        conn = connection or get_active_connection(async_mode=None)
+        qs = QuerySet(target_cls, conn)
+        return qs.traverse_from(
+            self,
+            *hops,
+            path=path,
+            direction=direction,
+            target_model=target_model,
+        )
+
+    def traverse_from_sync(
+        self,
+        *hops: Any,
+        path: Optional[str] = None,
+        direction: str = "out",
+        target_model: Optional[Type] = None,
+        connection: Optional[Any] = None,
+    ) -> Any:
+        """Build a sync QuerySet traversing from this saved document across arrow hops."""
+        if not self.id:
+            raise ValueError(f"Cannot traverse from unsaved {self.__class__.__name__}")
+        from .query.base import QuerySet
+
+        if hops and _is_connection_obj(hops[0]):
+            connection = hops[0]
+            hops = hops[1:]
+
+        target_cls = target_model or self.__class__
+        conn = connection or get_active_connection(async_mode=False)
+        qs = QuerySet(target_cls, conn)
+        return qs.traverse_from(
+            self,
+            *hops,
+            path=path,
+            direction=direction,
+            target_model=target_model,
+        )
 
     @classmethod
     def bulk_create(
@@ -3126,10 +3399,12 @@ class Document(metaclass=DocumentMetaclass):
             connection = get_active_connection(async_mode=True)
 
         collection_name = cls._get_collection_name()
-        fields_str = ", ".join(fields)
+        escaped_col = escape_identifier(collection_name)
+        escaped_idx = escape_identifier(index_name)
+        fields_str = ", ".join(escape_identifier(f) for f in fields)
 
         # Build the index definition
-        query = f"DEFINE INDEX IF NOT EXISTS {index_name} ON {collection_name} FIELDS {fields_str}"
+        query = f"DEFINE INDEX IF NOT EXISTS {escaped_idx} ON {escaped_col} FIELDS {fields_str}"
         default_analyzer_name = "ascii"
 
         # Add index type
@@ -3161,21 +3436,23 @@ class Document(metaclass=DocumentMetaclass):
                 query += " BM25"
             if kwargs.get("highlights"):
                 query += " HIGHLIGHTS"
-        elif kwargs.get("dimension"):
+        elif kwargs.get("dimension") or kwargs.get("vector"):
             # HNSW Vector Index
-            dim = kwargs["dimension"]
+            vec_info = kwargs.get("vector") if isinstance(kwargs.get("vector"), dict) else kwargs
+            dim = vec_info.get("dimension") or vec_info.get("dim") or kwargs.get("dimension")
             query += f" HNSW DIMENSION {dim}"
 
-            if kwargs.get("dist"):
-                query += f" DIST {kwargs['dist']}"
-            if kwargs.get("m"):
-                query += f" M {kwargs['m']}"
-            if kwargs.get("efc"):
-                query += f" EFC {kwargs['efc']}"
-            if kwargs.get("m0"):
-                query += f" M0 {kwargs['m0']}"
-            if kwargs.get("lm"):
-                query += f" LM {kwargs['lm']}"
+            dist = vec_info.get("distance") or vec_info.get("dist") or vec_info.get("metric", "COSINE")
+            if dist:
+                query += f" DIST {dist}"
+            if vec_info.get("m"):
+                query += f" M {vec_info['m']}"
+            if vec_info.get("efc"):
+                query += f" EFC {vec_info['efc']}"
+            if vec_info.get("m0"):
+                query += f" M0 {vec_info['m0']}"
+            if vec_info.get("lm"):
+                query += f" LM {vec_info['lm']}"
 
         # Add comment if provided
         if comment:
@@ -3239,10 +3516,12 @@ class Document(metaclass=DocumentMetaclass):
             connection = get_active_connection(async_mode=False)
 
         collection_name = cls._get_collection_name()
-        fields_str = ", ".join(fields)
+        escaped_col = escape_identifier(collection_name)
+        escaped_idx = escape_identifier(index_name)
+        fields_str = ", ".join(escape_identifier(f) for f in fields)
 
         # Build the index definition
-        query = f"DEFINE INDEX IF NOT EXISTS {index_name} ON {collection_name} FIELDS {fields_str}"
+        query = f"DEFINE INDEX IF NOT EXISTS {escaped_idx} ON {escaped_col} FIELDS {fields_str}"
         default_analyzer_name = "ascii"
 
         # Add index type
@@ -3272,21 +3551,23 @@ class Document(metaclass=DocumentMetaclass):
                 query += " BM25"
             if kwargs.get("highlights"):
                 query += " HIGHLIGHTS"
-        elif kwargs.get("dimension"):
+        elif kwargs.get("dimension") or kwargs.get("vector"):
             # HNSW Vector Index
-            dim = kwargs["dimension"]
+            vec_info = kwargs.get("vector") if isinstance(kwargs.get("vector"), dict) else kwargs
+            dim = vec_info.get("dimension") or vec_info.get("dim") or kwargs.get("dimension")
             query += f" HNSW DIMENSION {dim}"
 
-            if kwargs.get("dist"):
-                query += f" DIST {kwargs['dist']}"
-            if kwargs.get("m"):
-                query += f" M {kwargs['m']}"
-            if kwargs.get("efc"):
-                query += f" EFC {kwargs['efc']}"
-            if kwargs.get("m0"):
-                query += f" M0 {kwargs['m0']}"
-            if kwargs.get("lm"):
-                query += f" LM {kwargs['lm']}"
+            dist = vec_info.get("distance") or vec_info.get("dist") or vec_info.get("metric", "COSINE")
+            if dist:
+                query += f" DIST {dist}"
+            if vec_info.get("m"):
+                query += f" M {vec_info['m']}"
+            if vec_info.get("efc"):
+                query += f" EFC {vec_info['efc']}"
+            if vec_info.get("m0"):
+                query += f" M0 {vec_info['m0']}"
+            if vec_info.get("lm"):
+                query += f" LM {vec_info['lm']}"
 
         # Add comment if provided
         if comment:
@@ -3780,12 +4061,16 @@ class Document(metaclass=DocumentMetaclass):
         elif isinstance(field, SetField):
             if field.field_type:
                 inner_type = cls._get_field_type_for_surreal(field.field_type)
+                if inner_type.endswith(" FLEXIBLE"):
+                    inner_type = inner_type[: -len(" FLEXIBLE")]
                 field_type = f"set<{inner_type}>"
             else:
                 field_type = "set"
         elif isinstance(field, ListField):
             if field.field_type:
                 inner_type = cls._get_field_type_for_surreal(field.field_type)
+                if inner_type.endswith(" FLEXIBLE"):
+                    inner_type = inner_type[: -len(" FLEXIBLE")]
                 field_type = f"array<{inner_type}>"
             else:
                 field_type = "array"
@@ -3804,7 +4089,7 @@ class Document(metaclass=DocumentMetaclass):
             target_cls = field.document_type
             if hasattr(target_cls, "_meta") and target_cls._meta:
                 try:
-                    target_collection = target_cls._get_collection_name()
+                    target_collection = escape_identifier(target_cls._get_collection_name())
                     field_type = f"record<{target_collection}>"
                 except Exception:
                     field_type = "record"
@@ -3814,7 +4099,7 @@ class Document(metaclass=DocumentMetaclass):
             target_cls = field.to_document
             if hasattr(target_cls, "_meta") and target_cls._meta:
                 try:
-                    target_collection = target_cls._get_collection_name()
+                    target_collection = escape_identifier(target_cls._get_collection_name())
                     field_type = f"record<{target_collection}>"
                 except Exception:
                     field_type = "record"
@@ -3838,7 +4123,7 @@ class Document(metaclass=DocumentMetaclass):
             field_type = "table"
         elif isinstance(field, RecordIDField):
             target = getattr(field, "table_name", None)
-            field_type = f"record<{target}>" if target else "record"
+            field_type = f"record<{escape_identifier(target)}>" if target else "record"
         elif isinstance(field, FutureField):
             field_type = "any"
         elif hasattr(field, "get_surreal_type"):
@@ -3862,6 +4147,7 @@ class Document(metaclass=DocumentMetaclass):
     ) -> "FieldDef":
         """Convert a Document field to a ``FieldDef`` for the Table API."""
         from .table import FieldDef
+        from .fields import ListField, SetField, OptionField
         from .fields.embedded import EmbeddedField
         from .fields.specialized import ChoiceField
 
@@ -3885,19 +4171,71 @@ class Document(metaclass=DocumentMetaclass):
         if choices is None and isinstance(field, ChoiceField):
             choices = list(field.values)
 
-        # Embedded / Dict sub-fields
+        # Embedded / Dict / Array-of-Object sub-fields
         embedded_fds = None
         if schemafull:
             if isinstance(field, EmbeddedField):
+                id_f = getattr(field.document_type, "_meta", {}).get("id_field", "id")
                 embedded_fds = [
                     cls._make_fielddef(sn, sf, schemafull)
                     for sn, sf in field.document_type._fields.items()
+                    if sn != id_f
                 ]
             elif isinstance(field, DictField) and getattr(field, "schema", None):
                 embedded_fds = [
                     cls._make_fielddef(sk, sf, schemafull)
                     for sk, sf in field.schema.items()
                 ]
+            elif isinstance(field, (ListField, SetField)) and getattr(
+                field, "field_type", None
+            ) is not None:
+                inner = field.field_type
+                if isinstance(inner, OptionField) and getattr(inner, "field_type", None):
+                    inner = inner.field_type
+                if isinstance(inner, DictField):
+                    if getattr(inner, "schema", None):
+                        sub_fds = [
+                            cls._make_fielddef(sk, sf, schemafull)
+                            for sk, sf in inner.schema.items()
+                        ]
+                        embedded_fds = [
+                            FieldDef(
+                                name="*",
+                                type="object",
+                                required=False,
+                                flexible=getattr(inner, "flexible", True),
+                                embedded_fields=sub_fds,
+                            )
+                        ]
+                    elif getattr(inner, "flexible", True):
+                        embedded_fds = [
+                            FieldDef(
+                                name="*",
+                                type="object",
+                                required=False,
+                                flexible=True,
+                            )
+                        ]
+                elif isinstance(inner, EmbeddedField):
+                    inner_id_f = getattr(inner.document_type, "_meta", {}).get(
+                        "id_field", "id"
+                    )
+                    sub_fds = [
+                        cls._make_fielddef(sn, sf, schemafull)
+                        for sn, sf in inner.document_type._fields.items()
+                        if sn != inner_id_f
+                    ]
+                    embedded_fds = [
+                        FieldDef(
+                            name="*",
+                            type="object",
+                            required=False,
+                            flexible=getattr(inner, "flexible", False),
+                            embedded_fields=sub_fds or None,
+                        )
+                    ]
+
+        is_flexible = getattr(field, "flexible", False) if isinstance(field, (DictField, EmbeddedField)) else False
 
         return FieldDef(
             name=field.db_field or field_name,
@@ -3915,6 +4253,7 @@ class Document(metaclass=DocumentMetaclass):
             comment=getattr(field, "comment", None),
             is_set=getattr(field, "_is_set", False),
             reference=reference,
+            flexible=is_flexible,
             embedded_fields=embedded_fds,
         )
 
@@ -4749,14 +5088,21 @@ class RelationDocument(Document):
                         pass
                 extras[k] = v
 
-            extra_pairs = ", ".join(f"{k}: {_val_to_sql(v)}" for k, v in extras.items())
+            extra_pairs = ", ".join(
+                f"{escape_identifier(str(k))}: {_val_to_sql(v)}"
+                for k, v in extras.items()
+            )
+            in_sql = escape_record_id_str(in_id)
+            out_sql = escape_record_id_str(out_id)
             if extra_pairs:
-                rows_sql.append(f"{{in: {in_id}, out: {out_id}, {extra_pairs}}}")
+                rows_sql.append(f"{{in: {in_sql}, out: {out_sql}, {extra_pairs}}}")
             else:
-                rows_sql.append(f"{{in: {in_id}, out: {out_id}}}")
+                rows_sql.append(f"{{in: {in_sql}, out: {out_sql}}}")
 
-        sql = f"INSERT RELATION INTO {table} [{', '.join(rows_sql)}]"
+        sql = f"INSERT RELATION INTO {escape_identifier(str(table))} [{', '.join(rows_sql)}]"
         raw = await connection.client.query(sql)
+        if raw and isinstance(raw, list) and isinstance(raw[0], list):
+            raw = raw[0]
 
         results = []
         if raw and isinstance(raw, list):
@@ -4848,14 +5194,21 @@ class RelationDocument(Document):
                         pass
                 extras[k] = v
 
-            extra_pairs = ", ".join(f"{k}: {_val_to_sql(v)}" for k, v in extras.items())
+            extra_pairs = ", ".join(
+                f"{escape_identifier(str(k))}: {_val_to_sql(v)}"
+                for k, v in extras.items()
+            )
+            in_sql = escape_record_id_str(in_id)
+            out_sql = escape_record_id_str(out_id)
             if extra_pairs:
-                rows_sql.append(f"{{in: {in_id}, out: {out_id}, {extra_pairs}}}")
+                rows_sql.append(f"{{in: {in_sql}, out: {out_sql}, {extra_pairs}}}")
             else:
-                rows_sql.append(f"{{in: {in_id}, out: {out_id}}}")
+                rows_sql.append(f"{{in: {in_sql}, out: {out_sql}}}")
 
-        sql = f"INSERT RELATION INTO {table} [{', '.join(rows_sql)}]"
+        sql = f"INSERT RELATION INTO {escape_identifier(str(table))} [{', '.join(rows_sql)}]"
         raw = connection.client.query(sql)
+        if raw and isinstance(raw, list) and isinstance(raw[0], list):
+            raw = raw[0]
 
         results = []
         if raw and isinstance(raw, list):
@@ -4995,6 +5348,104 @@ class RelationDocument(Document):
         in_ids = [_norm(v) for v in in_docs if v]
         filters = {"in__in": in_ids, **additional_filters}
         return queryset.filter(**filters)
+
+    @classmethod
+    def find_by_out_document(cls, out_doc, **additional_filters):
+        """Query RelationDocument by out_document field (polyglot)."""
+        connection = get_active_connection(async_mode=None)
+        if connection is None or not connection.is_async():
+            return cls.find_by_out_document_sync(out_doc, **additional_filters)
+        queryset = QuerySet(cls, connection)
+        return queryset.where_out(out_doc).filter(**additional_filters) if additional_filters else queryset.where_out(out_doc)
+
+    @classmethod
+    def find_by_out_document_sync(cls, out_doc, **additional_filters):
+        """Query RelationDocument by out_document field synchronously."""
+        connection = ConnectionRegistry.get_default_connection(async_mode=False)
+        queryset = QuerySet(cls, connection)
+        return queryset.where_out(out_doc).filter(**additional_filters) if additional_filters else queryset.where_out(out_doc)
+
+    @classmethod
+    def find_by_out_documents(cls, out_docs, **additional_filters):
+        """Query RelationDocument where the ``out`` reference is any of the provided records (polyglot)."""
+        connection = get_active_connection(async_mode=None)
+        if connection is None or not connection.is_async():
+            return cls.find_by_out_documents_sync(out_docs, **additional_filters)
+        queryset = QuerySet(cls, connection)
+        qs = queryset.where_out(list(out_docs))
+        return qs.filter(**additional_filters) if additional_filters else qs
+
+    @classmethod
+    def find_by_out_documents_sync(cls, out_docs, **additional_filters):
+        """Synchronous version of :meth:`find_by_out_documents`."""
+        connection = ConnectionRegistry.get_default_connection(async_mode=False)
+        queryset = QuerySet(cls, connection)
+        qs = queryset.where_out(list(out_docs))
+        return qs.filter(**additional_filters) if additional_filters else qs
+
+    @classmethod
+    def exists_between(
+        cls,
+        source: Any = None,
+        target: Any = None,
+        connection: Optional[Any] = None,
+        **attrs: Any,
+    ) -> Union[bool, Any]:
+        """Return True if an edge exists between ``source`` and ``target`` (polyglot)."""
+        target_conn = connection or get_active_connection(async_mode=None)
+        if target_conn is not None and not target_conn.is_async():
+            return cls.exists_between_sync(
+                source=source, target=target, connection=target_conn, **attrs
+            )
+        qs = cls.objects.using(target_conn) if target_conn is not None else cls.objects
+        return qs.edge_exists(source=source, target=target, **attrs)
+
+    @classmethod
+    def exists_between_sync(
+        cls,
+        source: Any = None,
+        target: Any = None,
+        connection: Optional[Any] = None,
+        **attrs: Any,
+    ) -> bool:
+        """Return True if an edge exists between ``source`` and ``target`` synchronously."""
+        target_conn = connection or ConnectionRegistry.get_default_connection(
+            async_mode=False
+        )
+        qs = cls.objects.using(target_conn)
+        return qs.edge_exists_sync(source=source, target=target, **attrs)
+
+    @classmethod
+    def get_between(
+        cls,
+        source: Any = None,
+        target: Any = None,
+        connection: Optional[Any] = None,
+        **attrs: Any,
+    ) -> Union[Optional["RelationDocument"], Any]:
+        """Return the first edge between ``source`` and ``target``, or None (polyglot)."""
+        target_conn = connection or get_active_connection(async_mode=None)
+        if target_conn is not None and not target_conn.is_async():
+            return cls.get_between_sync(
+                source=source, target=target, connection=target_conn, **attrs
+            )
+        qs = cls.objects.using(target_conn) if target_conn is not None else cls.objects
+        return qs.get_edge(source=source, target=target, **attrs)
+
+    @classmethod
+    def get_between_sync(
+        cls,
+        source: Any = None,
+        target: Any = None,
+        connection: Optional[Any] = None,
+        **attrs: Any,
+    ) -> Optional["RelationDocument"]:
+        """Return the first edge between ``source`` and ``target``, or None synchronously."""
+        target_conn = connection or ConnectionRegistry.get_default_connection(
+            async_mode=False
+        )
+        qs = cls.objects.using(target_conn)
+        return qs.get_edge_sync(source=source, target=target, **attrs)
 
     def resolve_out(self, connection=None):
         """Resolve the out_document field.

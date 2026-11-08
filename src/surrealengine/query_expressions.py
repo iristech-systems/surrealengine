@@ -5,8 +5,9 @@ This module provides a query expression system that allows building complex
 queries programmatically and passing them to objects() and filter() methods.
 """
 
-from typing import List, Optional
-from .surrealql import escape_literal
+from typing import Any, Dict, List, Optional
+from surrealdb import RecordID
+from .surrealql import escape_literal, escape_record_id_str
 
 
 class Q:
@@ -68,6 +69,7 @@ class Q:
         self.conditions = []
         self.operator = 'AND'
         self.raw_query = None
+        self.params: Dict[str, Any] = {}
         
         # Add conditions from kwargs
         for key, value in kwargs.items():
@@ -78,6 +80,7 @@ class Q:
         result = Q()
         result.conditions = [self, other]
         result.operator = 'AND'
+        result.params = {**self.params, **getattr(other, 'params', {})}
         return result
     
     def __or__(self, other: 'Q') -> 'Q':
@@ -85,6 +88,7 @@ class Q:
         result = Q()
         result.conditions = [self, other]
         result.operator = 'OR'
+        result.params = {**self.params, **getattr(other, 'params', {})}
         return result
     
     def __invert__(self) -> 'Q':
@@ -92,20 +96,34 @@ class Q:
         result = Q()
         result.conditions = [self]
         result.operator = 'NOT'
+        result.params = dict(self.params)
         return result
     
     @classmethod
-    def raw(cls, query_string: str) -> 'Q':
-        """Create a raw query expression.
+    def raw(
+        cls,
+        query_string: str,
+        params: Optional[Dict[str, Any]] = None,
+        **kw_params: Any,
+    ) -> 'Q':
+        """Create a raw query expression with optional bound parameters.
         
         Args:
             query_string: Raw SurrealQL WHERE clause
+            params: Optional dict of bound parameters
+            **kw_params: Optional keyword bound parameters
             
         Returns:
             Q object with raw query
         """
         result = cls()
         result.raw_query = query_string
+        merged: Dict[str, Any] = {}
+        if params:
+            merged.update(params)
+        if kw_params:
+            merged.update(kw_params)
+        result.params = merged
         return result
     
     def to_conditions(self) -> List[tuple]:
@@ -144,7 +162,10 @@ class Q:
                         'contains': 'CONTAINS',
                         'startswith': 'STARTSWITH',
                         'endswith': 'ENDSWITH',
-                        'regex': 'REGEX'
+                        'regex': 'REGEX',
+                        'search': 'SEARCH',
+                        'match': 'SEARCH',
+                        'knn': 'KNN',
                     }
                     
                     surreal_op = op_map.get(operator, '=')
@@ -155,9 +176,13 @@ class Q:
         
         return []
     
-    def to_where_clause(self) -> str:
+    def to_where_clause(self, queryset: Any = None) -> str:
         """Convert this Q object to a WHERE clause string.
         
+        Args:
+            queryset: Optional QuerySet instance for field-aware escaping
+                (ReferenceField, RecordIDField, db_field mappings, colon-safe strings).
+
         Returns:
             WHERE clause string for SurrealQL
         """
@@ -175,7 +200,7 @@ class Q:
             child_clauses = []
             for c in self.conditions:
                 if isinstance(c, Q):
-                    child_clauses.append(f"({c.to_where_clause()})")
+                    child_clauses.append(f"({c.to_where_clause(queryset=queryset)})")
 
             if self.operator == 'NOT':
                 return f"NOT {child_clauses[0]}"
@@ -186,27 +211,46 @@ class Q:
             # This is a leaf node (e.g., Q(age__gt=25, active=True))
             # All conditions inside a single Q object are ANDed together.
             conditions = self.to_conditions()
+            if queryset is not None and hasattr(queryset, "_build_conditions"):
+                temp_qs = queryset._clone()
+                temp_qs.query_parts = list(conditions)
+                return " AND ".join(temp_qs._build_conditions())
+
             condition_strs = []
             for field, op, value in conditions:
                 if field == '__raw__':
                     condition_strs.append(value)
                 else:
+                    db_field = (
+                        "in"
+                        if field == "in_document"
+                        else ("out" if field == "out_document" else field)
+                    )
+                    is_rid_field = db_field in ("id", "in", "out")
                     # Handle special operators
                     if op in ('CONTAINS', 'STARTSWITH', 'ENDSWITH'):
                         if op == 'CONTAINS':
-                            condition_strs.append(f"string::contains({field}, {escape_literal(value)})")
+                            condition_strs.append(f"string::contains({db_field}, {escape_literal(value, allow_record_id_str=False)})")
                         elif op == 'STARTSWITH':
-                            condition_strs.append(f"string::starts_with({field}, {escape_literal(value)})")
+                            condition_strs.append(f"string::starts_with({db_field}, {escape_literal(value, allow_record_id_str=False)})")
                         elif op == 'ENDSWITH':
-                            condition_strs.append(f"string::ends_with({field}, {escape_literal(value)})")
+                            condition_strs.append(f"string::ends_with({db_field}, {escape_literal(value, allow_record_id_str=False)})")
                     elif op == 'REGEX':
-                        condition_strs.append(f"string::matches({field}, {escape_literal(value)})")
+                        condition_strs.append(f"string::matches({db_field}, {escape_literal(value, allow_record_id_str=False)})")
                     elif op in ('IN', 'NOT IN'):
-                        value_str = escape_literal(value)
-                        condition_strs.append(f"{field} {op} {value_str}")
+                        value_str = escape_literal(value, allow_record_id_str=is_rid_field)
+                        condition_strs.append(f"{db_field} {op} {value_str}")
+                    elif hasattr(value, "id") and not isinstance(value, (str, bytes, dict, RecordID)):
+                        condition_strs.append(f"{db_field} {op} {escape_record_id_str(getattr(value, 'id'))}")
+                    elif isinstance(value, RecordID):
+                        condition_strs.append(f"{db_field} {op} {escape_record_id_str(value)}")
+                    elif is_rid_field and isinstance(value, str) and ":" in value:
+                        condition_strs.append(f"{db_field} {op} {escape_record_id_str(value)}")
                     else:
-                        # Regular operators with proper escaping
-                        condition_strs.append(f"{field} {op} {escape_literal(value)}")
+                        # Regular operators with colon-safe string escaping on non-id fields
+                        condition_strs.append(
+                            f"{db_field} {op} {escape_literal(value, allow_record_id_str=is_rid_field)}"
+                        )
             
             return ' AND '.join(condition_strs)
 
@@ -338,9 +382,11 @@ class QueryExpression:
         """
         # Apply WHERE conditions using the corrected to_where_clause method
         if self.where:
-            where_clause = self.where.to_where_clause()
+            where_clause = self.where.to_where_clause(queryset=queryset)
             if where_clause:
                 queryset.query_parts.append(('__raw__', '=', where_clause))
+            if getattr(self.where, "params", None) and hasattr(queryset, "_query_params"):
+                queryset._query_params.update(self.where.params)
         
         # Apply FETCH
         if self.fetch_fields:
@@ -352,7 +398,7 @@ class QueryExpression:
         
         # Apply ORDER BY
         if self.order_by_field:
-            queryset.order_by_value = (self.order_by_field, self.order_by_direction)
+            queryset.order_by(self.order_by_field, self.order_by_direction)
         
         # Apply LIMIT
         if self.limit_value:

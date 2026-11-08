@@ -9,6 +9,7 @@ from typing import Any, Optional
 
 from .document import RelationDocument
 from .connection import ConnectionRegistry
+from .surrealql import escape_record_id_str
 
 
 async def update_relation_document(self, 
@@ -40,7 +41,7 @@ async def update_relation_document(self,
         raise RuntimeError("No connection available")
         
     # Update only the specified attributes
-    update_query = f"UPDATE {self.id} SET"
+    update_query = f"UPDATE {escape_record_id_str(str(self.id))} SET"
     
     # Add attributes
     updates = []
@@ -99,7 +100,7 @@ def update_relation_document_sync(self,
         raise RuntimeError("No connection available")
         
     # Update only the specified attributes
-    update_query = f"UPDATE {self.id} SET"
+    update_query = f"UPDATE {escape_record_id_str(str(self.id))} SET"
     
     # Add attributes
     updates = []

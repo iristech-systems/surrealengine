@@ -24,10 +24,12 @@ surrealdb_documentation/
 dist/
 build/
 tests/
+*.so
 
 # Rust
 target/
 
 docs/iristech_logo.png
 ROADMAP.md
+TACTIQ_*.md
 .DS_Store

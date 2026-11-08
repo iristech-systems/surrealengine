@@ -9,7 +9,7 @@ python-source = "src"
 
 [project]
 name = "surrealengine"
-version = "2.0.1"
+version = "2.1.0"
 description = "A powerful, asynchronous Object-Graph Mapper (OGM) and utility library for SurrealDB."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -34,11 +34,11 @@ classifiers = [
 
 # Core dependencies - minimal set required for basic functionality
 dependencies = [
-    # 3.0.0b7 is the first release whose embedded engine runs surrealdb-core 3.x,
+    # 3.0.0 is the GA release whose embedded engine runs surrealdb-core 3.x,
     # which is what makes local (mem://, file://, surrealkv://) and remote agree
     # on the 3.0 feature set. It is also a breaking API change from 2.x - see
-    # 3_0_update-path.md. Pinned below 4 because 3.x is still pre-release.
-    "surrealdb>=3.0.0b7,<4",     # Core SurrealDB client
+    # 3_0_update-path.md. Pinned below 4.
+    "surrealdb>=3.0.0,<4",       # Core SurrealDB client
     "typing-extensions>=4.12.0", # Typing support for older Python
     "cbor2>=5.6.0",              # CBOR serialization
     # The SDK's own floor. websockets.sync needs >=11.0; 11.0 deadlocks on close
@@ -54,7 +54,7 @@ dependencies = [
 # the main wheel, so it has to be asked for explicitly. Required for the local
 # half of SyncManager's local/remote read routing.
 embedded = [
-    "surrealdb[embedded]>=3.0.0b7,<4",
+    "surrealdb[embedded]>=3.0.0,<4",
 ]
 
 # Signals support (pre/post save hooks, etc.)

@@ -4,6 +4,8 @@ This directory contains feature demos and production-pattern examples.
 
 ## Start Here (Current Release)
 
+- `v2_1_surrealdb_3_0_features.ipynb`
+  - SurrealEngine v2.1.0 & SurrealDB 3.0.0 GA features on embedded `mem://`: safe identifier/record-ID escaping, `SCHEMAFULL` nested flexible arrays (`ListField(DictField())`), colon-safe string filters, `partial_update` (set & merge modes), edge helpers & multi-hop graph traversal, `where_raw`/`bind`, HNSW `ef` + distance projection, `QuerySet.stream()`, `SELECT VALUE` / `FROM ONLY` / `values_list`, and buffered transactions.
 - `v1_2_syncmanager_routing.ipynb`
   - Freshness routing (`stale_ok`, `realtime`, `auto`) with `SyncManager`.
 - `v1_2_context_scoped_sync_manager.ipynb`

@@ -59,6 +59,9 @@ class RecordIdUtils:
             
             >>> RecordIdUtils.normalize_record_id("user:⟨complex-id⟩")
             "user:⟨complex-id⟩"
+            
+            >>> RecordIdUtils.normalize_record_id("user:`complex-id`")
+            "user:`complex-id`"
         """
         if record_id is None:
             return None
@@ -162,10 +165,27 @@ class RecordIdUtils:
         if record_id.count(':') != 1:
             return False
         table, id_part = record_id.split(':', 1)
-        # Table name must be a valid identifier
-        if not table or not re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', table):
+        # Table name must be a valid identifier (bare, hyphenated, backticked, or angle-bracketed)
+        if not table:
+            return False
+        table_inner = table
+        if len(table_inner) >= 2 and table_inner.startswith("`") and table_inner.endswith("`"):
+            table_inner = table_inner[1:-1].replace("``", "`")
+        elif len(table_inner) >= 2 and table_inner.startswith("⟨") and table_inner.endswith("⟩"):
+            table_inner = table_inner[1:-1]
+        if not table_inner or not re.match(r'^[a-zA-Z_][a-zA-Z0-9_-]*$', table_inner):
             return False
         # ID part must exist and must not begin with '/'
+        if not id_part or id_part.startswith('/'):
+            return False
+        # Since SurrealDB 2.6.0 - and the 3.0.1 SDKs that render record ids with
+        # backticks instead of angle brackets - a quoted id is delimited with
+        # backticks, doubling a backtick to escape one. The older angle-bracket
+        # spelling is still parsed, so accept both.
+        if len(id_part) >= 2 and id_part.startswith("`") and id_part.endswith("`"):
+            id_part = id_part[1:-1].replace("``", "`")
+        elif len(id_part) >= 2 and id_part.startswith("⟨") and id_part.endswith("⟩"):
+            id_part = id_part[1:-1]
         if not id_part or id_part.startswith('/'):
             return False
         return True

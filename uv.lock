@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.10"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -618,7 +618,7 @@ name = "exceptiongroup"
 version = "1.3.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "typing-extensions", marker = "python_full_version < '3.11'" },
+    { name = "typing-extensions" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/50/79/66800aadf48771f6b62f7eb014e352e5d06856655206165d775e675a02c9/exceptiongroup-1.3.1.tar.gz", hash = "sha256:8b412432c6055b0b7d14c310000ae93352ed6754f70fa8f7c34141f91c4e3219", size = 30371, upload-time = "2025-11-21T23:01:54.787Z" }
 wheels = [
@@ -834,17 +834,17 @@ resolution-markers = [
     "python_full_version < '3.11'",
 ]
 dependencies = [
-    { name = "colorama", marker = "python_full_version < '3.11' and sys_platform == 'win32'" },
-    { name = "decorator", marker = "python_full_version < '3.11'" },
-    { name = "exceptiongroup", marker = "python_full_version < '3.11'" },
-    { name = "jedi", marker = "python_full_version < '3.11'" },
-    { name = "matplotlib-inline", marker = "python_full_version < '3.11'" },
-    { name = "pexpect", marker = "python_full_version < '3.11' and sys_platform != 'emscripten' and sys_platform != 'win32'" },
-    { name = "prompt-toolkit", marker = "python_full_version < '3.11'" },
-    { name = "pygments", marker = "python_full_version < '3.11'" },
-    { name = "stack-data", marker = "python_full_version < '3.11'" },
-    { name = "traitlets", marker = "python_full_version < '3.11'" },
-    { name = "typing-extensions", marker = "python_full_version < '3.11'" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
+    { name = "decorator" },
+    { name = "exceptiongroup" },
+    { name = "jedi" },
+    { name = "matplotlib-inline" },
+    { name = "pexpect", marker = "sys_platform != 'emscripten' and sys_platform != 'win32'" },
+    { name = "prompt-toolkit" },
+    { name = "pygments" },
+    { name = "stack-data" },
+    { name = "traitlets" },
+    { name = "typing-extensions" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/85/31/10ac88f3357fc276dc8a64e8880c82e80e7459326ae1d0a211b40abf6665/ipython-8.37.0.tar.gz", hash = "sha256:ca815841e1a41a1e6b73a0b08f3038af9b2252564d01fc405356d34033012216", size = 5606088, upload-time = "2025-05-31T16:39:09.613Z" }
 wheels = [
@@ -860,17 +860,17 @@ resolution-markers = [
     "python_full_version >= '3.11' and python_full_version < '3.14'",
 ]
 dependencies = [
-    { name = "colorama", marker = "python_full_version >= '3.11' and sys_platform == 'win32'" },
-    { name = "decorator", marker = "python_full_version >= '3.11'" },
-    { name = "ipython-pygments-lexers", marker = "python_full_version >= '3.11'" },
-    { name = "jedi", marker = "python_full_version >= '3.11'" },
-    { name = "matplotlib-inline", marker = "python_full_version >= '3.11'" },
-    { name = "pexpect", marker = "python_full_version >= '3.11' and sys_platform != 'emscripten' and sys_platform != 'win32'" },
-    { name = "prompt-toolkit", marker = "python_full_version >= '3.11'" },
-    { name = "pygments", marker = "python_full_version >= '3.11'" },
-    { name = "stack-data", marker = "python_full_version >= '3.11'" },
-    { name = "traitlets", marker = "python_full_version >= '3.11'" },
-    { name = "typing-extensions", marker = "python_full_version == '3.11.*'" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
+    { name = "decorator" },
+    { name = "ipython-pygments-lexers" },
+    { name = "jedi" },
+    { name = "matplotlib-inline" },
+    { name = "pexpect", marker = "sys_platform != 'emscripten' and sys_platform != 'win32'" },
+    { name = "prompt-toolkit" },
+    { name = "pygments" },
+    { name = "stack-data" },
+    { name = "traitlets" },
+    { name = "typing-extensions", marker = "python_full_version < '3.12'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/12/51/a703c030f4928646d390b4971af4938a1b10c9dfce694f0d99a0bb073cb2/ipython-9.8.0.tar.gz", hash = "sha256:8e4ce129a627eb9dd221c41b1d2cdaed4ef7c9da8c17c63f6f578fe231141f83", size = 4424940, upload-time = "2025-12-03T10:18:24.353Z" }
 wheels = [
@@ -882,7 +882,7 @@ name = "ipython-pygments-lexers"
 version = "1.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pygments", marker = "python_full_version >= '3.11'" },
+    { name = "pygments" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/ef/4c/5dd1d8af08107f88c7f741ead7a40854b8ac24ddf9ae850afbcf698aa552/ipython_pygments_lexers-1.1.1.tar.gz", hash = "sha256:09c0138009e56b6854f9535736f4171d855c8c08a563a0dcd8022f78355c7e81", size = 8393, upload-time = "2025-01-17T11:24:34.505Z" }
 wheels = [
@@ -2380,7 +2380,7 @@ wheels = [
 
 [[package]]
 name = "surrealdb"
-version = "3.0.0b7"
+version = "3.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -2389,9 +2389,9 @@ dependencies = [
     { name = "typing-extensions", marker = "python_full_version < '3.12'" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4d/33/eb483d4934a912aee28ce2d9275a41721ff5d64f68ddab6f36dafd5996be/surrealdb-3.0.0b7.tar.gz", hash = "sha256:abbc5d97c05d44ec1687e9157170ea93f317013c16bc6f5376ad89fc114dce71", size = 355868, upload-time = "2026-08-15T19:22:31.686Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ac/63/1ee871aeb62c77206bcb7e78ed58bb8df38b2df970b88a885812e7bb53de/surrealdb-3.0.0.tar.gz", hash = "sha256:1b885704ac871de5d5eb8fac476a746b26fe2f2cd3e833c4c91abd11d2bdb615", size = 604948, upload-time = "2026-11-04T15:09:22.323Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/06/ae/ecd86c76148551da95f9efa49fdf877281af3e456863ffedf49209958a9e/surrealdb-3.0.0b7-py3-none-any.whl", hash = "sha256:57797139b6ff64f6c622663ec9e1c895c0482da3b075f1f1ccc0d3598c88d311", size = 186735, upload-time = "2026-08-15T19:22:30.366Z" },
+    { url = "https://files.pythonhosted.org/packages/d0/bf/fc43cd57e40955458853c9eab71040d93f7c20496403341561bc56de1def/surrealdb-3.0.0-py3-none-any.whl", hash = "sha256:b7478f7093e7996ed3854f61affa62566fb8541d5a388a56c624ad3ffd1bc0fe", size = 298303, upload-time = "2026-11-04T15:09:20.738Z" },
 ]
 
 [package.optional-dependencies]
@@ -2401,22 +2401,22 @@ embedded = [
 
 [[package]]
 name = "surrealdb-embedded"
-version = "3.0.0b7"
+version = "3.0.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/93/d7/cd2b15bf318563b33876b03cf37b4e1bcbf59df830d6e6508c70b973c7e4/surrealdb_embedded-3.0.0b7.tar.gz", hash = "sha256:4fb11733fd430234933bd94a040a01ffa6068d221c5df6aad7602c0072b7bfb3", size = 34383, upload-time = "2026-08-15T19:35:51.052Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/73/f1/13726f06f92cde5f3fb42857d55505a173a5519c12a68aac36242476d658/surrealdb_embedded-3.0.0.tar.gz", hash = "sha256:af2bd8adb84601d166683660e3d895a2c69ef9f512bcd69cf6e5fb6f91f66631", size = 40775, upload-time = "2026-11-04T15:46:02.537Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/03/96/1fc438d10141a3afad61c67d2b258e92d53e827f6710355952ca1f5afec0/surrealdb_embedded-3.0.0b7-cp39-abi3-macosx_10_12_x86_64.whl", hash = "sha256:04bae0a01540e674491532197588802a3ea66f6a1622eb601b06aa138054a635", size = 6669869, upload-time = "2026-08-15T19:35:39.129Z" },
-    { url = "https://files.pythonhosted.org/packages/e5/a8/5f064bce280eb33adca74b7e0a9554682b267d688bc3c99473498bc4e6c5/surrealdb_embedded-3.0.0b7-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:f5c694ef523b55a676b6cf64549629a856681764b9714399ceb17a9e4b97abb0", size = 6340075, upload-time = "2026-08-15T19:35:40.944Z" },
-    { url = "https://files.pythonhosted.org/packages/fe/bb/4943ca30e0a24591c891e995191616a8b378521684cdface88c7f79b8e7a/surrealdb_embedded-3.0.0b7-cp39-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:d2197ef35f144d043bb8ce1bbd33ee12bc2b3bcd73882f5e4239641065a95bb9", size = 7452985, upload-time = "2026-08-15T19:35:42.68Z" },
-    { url = "https://files.pythonhosted.org/packages/df/5f/f434f55ffffba4f41ce73e6ee6572d76fa267197f521d272adf4f211fa50/surrealdb_embedded-3.0.0b7-cp39-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:a49b47e145df6d427645654428b7a42388521d11df3dd9aa5c99317e6eeabfeb", size = 7491623, upload-time = "2026-08-15T19:35:44.384Z" },
-    { url = "https://files.pythonhosted.org/packages/fd/d7/b9a28b4a47a068bb307470411dbca03c076b87d9e38f6b12897c5eb86b9c/surrealdb_embedded-3.0.0b7-cp39-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:6b7b365a5fafd841ce4c096b99a4f23a6bb717d27c12674d80b4340101ed3603", size = 7633959, upload-time = "2026-08-15T19:35:46.01Z" },
-    { url = "https://files.pythonhosted.org/packages/ed/a1/c0342fc8bfbba3600435a155b9ff853dbc35147483cf8786c37c7c19d950/surrealdb_embedded-3.0.0b7-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:0c1eac0534109765e98d476d339bc3f3ed4f81644e177f7f944ccfd84cdab608", size = 7769856, upload-time = "2026-08-15T19:35:47.801Z" },
-    { url = "https://files.pythonhosted.org/packages/10/c5/271dc59f487e714fe48bbb4075644abb8cb14ca81b1c395686603f2498d5/surrealdb_embedded-3.0.0b7-cp39-abi3-win_amd64.whl", hash = "sha256:230c88555e4ed83ee140362f555476e74c3f6bba2cd25d3f02aec8a113f22240", size = 6395007, upload-time = "2026-08-15T19:35:49.462Z" },
+    { url = "https://files.pythonhosted.org/packages/62/9c/51b8aeaa40d0d7d7d16305b20754d04b84e470c2d39652c6570414cd09d5/surrealdb_embedded-3.0.0-cp39-abi3-macosx_10_12_x86_64.whl", hash = "sha256:db98601f554d312cf1012b0f1bfc1948193fd32ea17973be2c49a946db7273b8", size = 13230480, upload-time = "2026-11-04T15:45:41.515Z" },
+    { url = "https://files.pythonhosted.org/packages/e4/d9/8eee66463d72c1ba0c959a0f6ce722f8121b4723e8307928a1586e98f740/surrealdb_embedded-3.0.0-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:2175bec5bbf219a13209356d84080833b0c040b268d49c523ab9178b5029cbef", size = 11866915, upload-time = "2026-11-04T15:45:44.672Z" },
+    { url = "https://files.pythonhosted.org/packages/96/c1/ca118456fb5613004492f13574f359af5b79862fc6a08120ce12b495f40b/surrealdb_embedded-3.0.0-cp39-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:f71c341b32033e9580d1fc589acee8c031b52693ddfb0a370df1c1d56c015e70", size = 14372585, upload-time = "2026-11-04T15:45:47.384Z" },
+    { url = "https://files.pythonhosted.org/packages/6f/7b/1816b153d54648a631e8b8136727c6ec9660d90cf9e7fc0989dfe7f1fbf9/surrealdb_embedded-3.0.0-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:5011d7e9179a27b21e0a82da43a761d61a94daf35f91192a9dd8c772381a6f14", size = 14629757, upload-time = "2026-11-04T15:45:50.498Z" },
+    { url = "https://files.pythonhosted.org/packages/7b/3e/531f81e90569dcecbf41d78ae460d36c0cd7adc5913f7e43f872b0ecb405/surrealdb_embedded-3.0.0-cp39-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:36d86cb113d1ad8e548a2bad207ed5b104c1299f6b486409d057e0933000e9da", size = 14557816, upload-time = "2026-11-04T15:45:53.819Z" },
+    { url = "https://files.pythonhosted.org/packages/3f/fd/703363599f646cadbe5780b2abcd3c6f4d5041f09796e53a75af8afaa470/surrealdb_embedded-3.0.0-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:54291a4de6782e060b7d2cb7089f9f31a15d8a68130bd44470b5e90630bf7a9b", size = 14908747, upload-time = "2026-11-04T15:45:57.375Z" },
+    { url = "https://files.pythonhosted.org/packages/f6/74/844975bd55a370ce53a3f5c2a66c42da9b388778b84aa84b30282070e8ea/surrealdb_embedded-3.0.0-cp39-abi3-win_amd64.whl", hash = "sha256:ddd3702b24907e5a709016de4874b1f9d0946a3282520528dc199730c9fb7714", size = 12880587, upload-time = "2026-11-04T15:46:00.57Z" },
 ]
 
 [[package]]
 name = "surrealengine"
-version = "2.0.1"
+version = "2.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "cbor2" },
@@ -2475,8 +2475,8 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.21.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4.0" },
-    { name = "surrealdb", specifier = ">=3.0.0b7,<4" },
-    { name = "surrealdb", extras = ["embedded"], marker = "extra == 'embedded'", specifier = ">=3.0.0b7,<4" },
+    { name = "surrealdb", specifier = ">=3.0.0,<4" },
+    { name = "surrealdb", extras = ["embedded"], marker = "extra == 'embedded'", specifier = ">=3.0.0,<4" },
     { name = "surrealengine", extras = ["embedded", "signals", "data", "jupyter"], marker = "extra == 'all'" },
     { name = "typing-extensions", specifier = ">=4.12.0" },
     { name = "websockets", specifier = ">=14.1" },

@@ -4,7 +4,13 @@ from .exceptions import MultipleObjectsReturned, DoesNotExist
 from surrealdb import RecordID
 from .pagination import PaginationResult
 from .record_id_utils import RecordIdUtils
-from .surrealql import escape_literal
+from .surrealql import (
+    escape_identifier,
+    escape_literal,
+    escape_record_id_part,
+    escape_record_id_str,
+    format_traversal_path,
+)
 
 T = TypeVar("T", bound="BaseQuerySet")
 
@@ -61,6 +67,7 @@ class BaseQuerySet:
         self.limit_value: Optional[int] = None
         self.start_value: Optional[int] = None
         self.order_by_value: Optional[Tuple[str, str]] = None
+        self.order_by_fields: List[Tuple[str, str]] = []
         self.order_by_raw_value: Optional[str] = None
         self.group_by_fields: List[str] = []
         self.split_fields: List[str] = []
@@ -78,14 +85,18 @@ class BaseQuerySet:
         self.sync_manager: Optional[Any] = None
         self.group_by_all: bool = False
         self.distinct_value: Optional[str] = None
+        self._query_params: Dict[str, Any] = {}
         # Graph traversal state
         self._traversal_path: Optional[str] = None
         self._traversal_unique: bool = True
         self._traversal_max_depth: Optional[int] = None
+        self._from_traversal_target: Optional[str] = None
         # Performance optimization attributes
         self._bulk_id_selection: Optional[List[Any]] = None
         self._id_range_selection: Optional[Tuple[Any, Any, bool]] = None
         self._prefer_direct_access: bool = False
+        self._select_value_field: Optional[str] = None
+        self._from_only: bool = False
 
     def is_async_connection(self) -> bool:
         """Check if the connection is asynchronous.
@@ -138,12 +149,17 @@ class BaseQuerySet:
                 result = query.apply_to_queryset(result)
             # Handle Q object
             elif hasattr(query, "to_conditions"):
+                if getattr(query, "params", None):
+                    result._query_params.update(query.params)
                 conditions = query.to_conditions()
                 if conditions:
                     result.query_parts.extend(conditions)
                 else:
                     # Fallback to raw WHERE clause for complex queries
-                    where_clause = query.to_where_clause()
+                    try:
+                        where_clause = query.to_where_clause(queryset=result)
+                    except TypeError:
+                        where_clause = query.to_where_clause()
                     if where_clause:
                         result.query_parts.append(("__raw__", "=", where_clause))
 
@@ -208,6 +224,182 @@ class BaseQuerySet:
 
         return result
 
+    @staticmethod
+    def _extract_endpoint_id(endpoint: Any) -> Any:
+        """Extract a record ID from a Document instance, RecordID, dict, or string."""
+        if isinstance(endpoint, RecordID):
+            return endpoint
+        if isinstance(endpoint, dict) and "id" in endpoint:
+            return endpoint["id"]
+        if hasattr(endpoint, "id") and not isinstance(endpoint, (str, bytes)):
+            rid = getattr(endpoint, "id")
+            if not rid:
+                raise ValueError(
+                    f"Cannot filter by unsaved {endpoint.__class__.__name__} instance (id is None)"
+                )
+            return rid
+        return endpoint
+
+    def where_in(self: T, source: Any, *more_sources: Any) -> T:
+        """Filter relation/edge records by their incoming (``in``) endpoint.
+
+        Accepts a single Document/RecordID/'table:id' string, multiple positional
+        endpoints, or an iterable of endpoints (emitting ``in IN [...]``).
+        """
+        clone = self._clone()
+        if more_sources:
+            items = [self._extract_endpoint_id(s) for s in (source, *more_sources)]
+            clone.query_parts.append(("in", "IN", items))
+        elif isinstance(source, (list, tuple, set)):
+            items = [self._extract_endpoint_id(s) for s in source]
+            clone.query_parts.append(("in", "IN", items))
+        else:
+            clone.query_parts.append(("in", "=", self._extract_endpoint_id(source)))
+        return clone
+
+    def where_out(self: T, target: Any, *more_targets: Any) -> T:
+        """Filter relation/edge records by their outgoing (``out``) endpoint.
+
+        Accepts a single Document/RecordID/'table:id' string, multiple positional
+        endpoints, or an iterable of endpoints (emitting ``out IN [...]``).
+        """
+        clone = self._clone()
+        if more_targets:
+            items = [self._extract_endpoint_id(t) for t in (target, *more_targets)]
+            clone.query_parts.append(("out", "IN", items))
+        elif isinstance(target, (list, tuple, set)):
+            items = [self._extract_endpoint_id(t) for t in target]
+            clone.query_parts.append(("out", "IN", items))
+        else:
+            clone.query_parts.append(("out", "=", self._extract_endpoint_id(target)))
+        return clone
+
+    def where_edge(
+        self: T,
+        source: Any = None,
+        target: Any = None,
+        **attrs: Any,
+    ) -> T:
+        """Filter relation/edge records by ``in`` (source), ``out`` (target), and edge attributes."""
+        result = self._clone()
+        if source is not None:
+            result = result.where_in(source)
+        if target is not None:
+            result = result.where_out(target)
+        if attrs:
+            result = result.filter(**attrs)
+        return result
+
+    def between(
+        self: T,
+        source: Any = None,
+        target: Any = None,
+        **attrs: Any,
+    ) -> T:
+        """Alias for :meth:`where_edge` filtering an edge between *source* (``in``) and *target* (``out``)."""
+        return self.where_edge(source=source, target=target, **attrs)
+
+    def bind(
+        self: T,
+        params: Optional[Dict[str, Any]] = None,
+        **kw_params: Any,
+    ) -> T:
+        """Bind query parameters (``$param``) for execution with this QuerySet."""
+        clone = self._clone()
+        if params:
+            clone._query_params.update(params)
+        if kw_params:
+            clone._query_params.update(kw_params)
+        return clone
+
+    def where_raw(
+        self: T,
+        clause: str,
+        params: Optional[Dict[str, Any]] = None,
+        **kw_params: Any,
+    ) -> T:
+        """Append a raw SurrealQL ``WHERE`` predicate with optional bound parameters."""
+        clone = self._clone()
+        cleaned = (clause or "").strip()
+        if cleaned:
+            if " OR " in cleaned.upper() and not (
+                cleaned.startswith("(") and cleaned.endswith(")")
+            ):
+                cleaned = f"({cleaned})"
+            clone.query_parts.append(("__raw__", "=", cleaned))
+        if params:
+            clone._query_params.update(params)
+        if kw_params:
+            clone._query_params.update(kw_params)
+        return clone
+
+    def with_traversal(
+        self: T,
+        alias: str,
+        *hops: Any,
+        path: Optional[str] = None,
+        direction: str = "out",
+        target: Any = None,
+        wildcard_fields: bool = True,
+    ) -> T:
+        """Project a single- or multi-hop graph traversal into the ``SELECT`` list as ``alias``.
+
+        Examples:
+            >>> qs.with_traversal("friends", "->knows->users")
+            >>> qs.with_traversal("authored_articles", ("out", "authored", "articles"), wildcard_fields=True)
+            >>> qs.with_traversal("inbound_refs", "referenced_by", direction="in")
+        """
+        clone = self._clone()
+        hop_args = (path,) if path is not None and not hops else hops
+        formatted = format_traversal_path(*hop_args, direction=direction, target=target)
+        if wildcard_fields and formatted and not formatted.endswith(".*"):
+            formatted = f"{formatted}.*"
+        safe_alias = escape_identifier(str(alias))
+        clone._append_select_expression(f"{formatted} AS {safe_alias}")
+        return clone
+
+    def project_traversal(
+        self: T,
+        alias: str,
+        *hops: Any,
+        path: Optional[str] = None,
+        direction: str = "out",
+        target: Any = None,
+        wildcard_fields: bool = True,
+    ) -> T:
+        """Alias for :meth:`with_traversal`."""
+        return self.with_traversal(
+            alias,
+            *hops,
+            path=path,
+            direction=direction,
+            target=target,
+            wildcard_fields=wildcard_fields,
+        )
+
+    def project_edge(
+        self: T,
+        alias: str,
+        edge: Any,
+        direction: str = "out",
+        *,
+        wildcard_fields: bool = True,
+    ) -> T:
+        """Project relation edge records (``->edge.* AS alias`` or ``<-edge.* AS alias``) into ``SELECT``."""
+        clone = self._clone()
+        edge_name = (
+            edge._get_collection_name()
+            if hasattr(edge, "_get_collection_name")
+            else str(edge)
+        )
+        d = str(direction or "out").strip().lower()
+        arrow = "<-" if d in ("<-", "in", "inbound") else ("<->" if d in ("<->", "both") else "->")
+        safe_edge = escape_identifier(edge_name)
+        suffix = ".*" if wildcard_fields else ""
+        safe_alias = escape_identifier(str(alias))
+        clone._append_select_expression(f"{arrow}{safe_edge}{suffix} AS {safe_alias}")
+        return clone
+
     def search(self: T, text: str, *fields: Union[str, Any]) -> T:
         """Perform a full-text search using the @@ operator.
 
@@ -246,18 +438,28 @@ class BaseQuerySet:
         field: Union[str, Any],
         vector: Any,
         k: int = 10,
-        metric: Optional[str] = None,
+        metric: Optional[Union[str, int]] = None,
+        *,
+        ef: Optional[int] = None,
+        bind_param: Optional[str] = None,
+        distance_alias: Optional[str] = None,
+        order_by_distance: bool = False,
     ) -> T:
-        """Perform semantic vector search using SurrealQL KNN syntax.
+        """Perform semantic vector search using SurrealQL KNN / HNSW syntax.
 
-        The generated condition follows SurrealQL's documented KNN operator form:
-        `field <|K,DISTANCE_METRIC|> [vector...]`.
+        Supports both brute-force metric KNN (``field <|K,METRIC|> $qv``) and
+        HNSW index search with expansion factor ``ef`` (``field <|K,EF|> $qv``).
 
         Args:
             field: Vector field name (or Field instance)
-            vector: Query embedding/vector
+            vector: Query embedding/vector (or bound parameter name like ``"$qv"`` / ``Expr.var("qv")``)
             k: Number of nearest neighbors to retrieve
-            metric: Optional distance metric. If omitted, inferred from Meta.indexes.
+            metric: Optional distance metric (or integer HNSW ``ef``). If omitted, inferred from Meta.indexes.
+            ef: Optional HNSW search expansion factor (emits ``<|K,EF|>``).
+            bind_param: Optional parameter name (e.g. ``"qv"``) to bind ``vector`` into query params
+                instead of inlining the vector literal.
+            distance_alias: Optional alias to project ``vector::distance::knn() AS <alias>``.
+            order_by_distance: When True (and ``distance_alias`` is set), orders by the distance alias ASC.
 
         Returns:
             A cloned QuerySet with a vector KNN condition.
@@ -268,13 +470,32 @@ class BaseQuerySet:
             "vector": vector,
             "k": k,
             "metric": metric,
+            "ef": ef,
+            "bind_param": bind_param,
         }
         clone.query_parts.append((field_name, "KNN", payload))
+        if distance_alias:
+            safe_alias = escape_identifier(str(distance_alias))
+            clone._append_select_expression(f"vector::distance::knn() AS {safe_alias}")
+            if order_by_distance:
+                clone.order_by(str(distance_alias), "ASC")
+        elif order_by_distance:
+            clone._append_select_expression("vector::distance::knn() AS _knn_distance")
+            clone.order_by("_knn_distance", "ASC")
         return clone
 
-    def _normalize_vector_metric(self, metric: str) -> str:
-        """Normalize and validate vector distance metric names."""
+    def _normalize_vector_metric(self, metric: Union[str, int]) -> str:
+        """Normalize and validate vector distance metric names or integer HNSW ef."""
+        if isinstance(metric, int) and not isinstance(metric, bool):
+            if metric <= 0:
+                raise ValueError(f"HNSW 'ef' must be a positive integer, got {metric}.")
+            return str(metric)
         normalized = str(metric).strip().upper()
+        if normalized.isdigit():
+            val = int(normalized)
+            if val <= 0:
+                raise ValueError(f"HNSW 'ef' must be a positive integer, got {metric}.")
+            return str(val)
         if normalized not in _ALLOWED_VECTOR_METRICS:
             allowed = ", ".join(sorted(_ALLOWED_VECTOR_METRICS))
             raise ValueError(
@@ -317,15 +538,26 @@ class BaseQuerySet:
             )
 
     def _infer_vector_metric(
-        self, field_name: str, explicit_metric: Optional[str]
+        self,
+        field_name: str,
+        explicit_metric: Optional[Union[str, int]],
+        explicit_ef: Optional[int] = None,
     ) -> str:
-        """Infer metric from Meta.indexes when not provided explicitly.
+        """Infer metric or HNSW ef from arguments or Meta.indexes.
 
         Precedence:
-        1) explicit metric argument
-        2) single unique dist from vector index metadata for the field
-        3) raise clear validation error
+        1) explicit ef argument (emits integer ef for HNSW `<|K,EF|>`)
+        2) explicit metric argument (metric name or integer ef)
+        3) single unique ef or dist from vector index metadata for the field
+        4) raise clear validation error
         """
+        if explicit_ef is not None:
+            if not isinstance(explicit_ef, int) or isinstance(explicit_ef, bool) or explicit_ef <= 0:
+                raise ValueError(
+                    f"KNN 'ef' for field '{field_name}' must be a positive integer."
+                )
+            return str(explicit_ef)
+
         if explicit_metric is not None:
             return self._normalize_vector_metric(explicit_metric)
 
@@ -333,7 +565,7 @@ class BaseQuerySet:
         if not document_class or not hasattr(document_class, "_meta"):
             raise ValueError(
                 f"Unable to infer vector metric for field '{field_name}'; "
-                "provide metric explicitly."
+                "provide metric or ef explicitly."
             )
 
         indexes = (document_class._meta or {}).get("indexes", []) or []
@@ -345,6 +577,9 @@ class BaseQuerySet:
                 continue
             fields = index.get("fields", []) or []
             if field_name not in fields:
+                continue
+            if index.get("ef") is not None and not index.get("dist"):
+                inferred_metrics.append(str(int(index["ef"])))
                 continue
             dist = index.get("dist")
             if dist:
@@ -363,16 +598,18 @@ class BaseQuerySet:
 
         raise ValueError(
             f"Unable to infer vector metric for field '{field_name}' from index metadata; "
-            "provide metric explicitly."
+            "provide metric or ef explicitly."
         )
 
     def _normalize_knn_payload(
         self, field_name: str, value: Any
-    ) -> Tuple[List[float], int, str]:
-        """Normalize KNN payload into (vector, k, metric)."""
+    ) -> Tuple[Any, int, str]:
+        """Normalize KNN payload into (vector_or_expr, k, metric_or_ef)."""
         vector_value: Any
         k_value: Any
-        metric_value: Optional[str]
+        metric_value: Optional[Union[str, int]] = None
+        ef_value: Optional[int] = None
+        bind_param: Optional[str] = None
 
         if isinstance(value, dict):
             if "vector" not in value or "k" not in value:
@@ -382,29 +619,52 @@ class BaseQuerySet:
             vector_value = value.get("vector")
             k_value = value.get("k")
             metric_value = value.get("metric")
+            ef_value = value.get("ef")
+            bind_param = value.get("bind_param")
         elif isinstance(value, (tuple, list)):
             if len(value) == 2:
                 vector_value, k_value = value
-                metric_value = None
             elif len(value) == 3:
-                vector_value, k_value, metric_value = value
+                vector_value, k_value, third = value
+                if isinstance(third, int) and not isinstance(third, bool):
+                    ef_value = third
+                else:
+                    metric_value = third
             else:
                 raise ValueError(
                     f"KNN tuple/list for field '{field_name}' must be (vector, k) "
-                    "or (vector, k, metric)."
+                    "or (vector, k, metric_or_ef)."
                 )
         else:
             raise ValueError(
                 f"KNN value for field '{field_name}' must be dict, tuple, or list."
             )
 
-        if hasattr(vector_value, "tolist"):
-            vector_value = vector_value.tolist()
-
-        if not isinstance(k_value, int) or k_value <= 0:
+        if not isinstance(k_value, int) or isinstance(k_value, bool) or k_value <= 0:
             raise ValueError(
                 f"KNN 'k' for field '{field_name}' must be a positive integer."
             )
+
+        metric_or_ef = self._infer_vector_metric(field_name, metric_value, ef_value)
+
+        # Allow Expr.var("qv") or "$qv" string reference to a bound parameter
+        try:
+            from .expr import Expr  # type: ignore
+        except Exception:
+            Expr = None  # type: ignore
+
+        if Expr is not None and isinstance(vector_value, Expr):
+            return vector_value, k_value, metric_or_ef
+        if isinstance(vector_value, str) and vector_value.strip().startswith("$"):
+            param_key = vector_value.strip()[1:]
+            if param_key in self._query_params:
+                bound_vec = self._query_params[param_key]
+                if isinstance(bound_vec, (list, tuple)):
+                    self._validate_vector_dimension(field_name, [float(v) for v in bound_vec])
+            return Expr.raw(vector_value.strip()) if Expr is not None else vector_value.strip(), k_value, metric_or_ef
+
+        if hasattr(vector_value, "tolist"):
+            vector_value = vector_value.tolist()
 
         converted_vector = self._convert_value_for_query(field_name, vector_value)
         if hasattr(converted_vector, "tolist"):
@@ -417,8 +677,12 @@ class BaseQuerySet:
 
         vector_list = [float(v) for v in converted_vector]
         self._validate_vector_dimension(field_name, vector_list)
-        metric = self._infer_vector_metric(field_name, metric_value)
-        return vector_list, k_value, metric
+        if bind_param:
+            clean_param = str(bind_param).lstrip("$")
+            self._query_params[clean_param] = vector_list
+            if Expr is not None:
+                return Expr.var(clean_param), k_value, metric_or_ef
+        return vector_list, k_value, metric_or_ef
 
     def only(self: T, *fields: str) -> T:
         """Select only the specified fields.
@@ -429,6 +693,25 @@ class BaseQuerySet:
         if "id" not in select_fields:
             select_fields.append("id")
         clone.select_fields = select_fields
+        return clone
+
+    def select_value(self: T, field: Union[str, Any]) -> T:
+        """Select a single field using SurrealQL ``SELECT VALUE <field>``.
+
+        SurrealDB 3.0 ``SELECT VALUE`` returns a flat list of scalar values
+        directly rather than a list of ``{field: value}`` objects.
+        """
+        clone = self._clone()
+        field_name = field.name if hasattr(field, "name") else str(field).strip()
+        if not field_name:
+            raise ValueError("select_value() requires a non-empty field name")
+        clone._select_value_field = field_name
+        return clone
+
+    def from_only(self: T, value: bool = True) -> T:
+        """Emit ``FROM ONLY <target>`` in the generated ``SELECT`` statement."""
+        clone = self._clone()
+        clone._from_only = bool(value)
         return clone
 
     def omit(self: T, *fields: str) -> T:
@@ -453,11 +736,75 @@ class BaseQuerySet:
         self.start_value = value
         return self
 
-    def order_by(self: T, field: str, direction: str = "ASC") -> T:
-        """Set the field and direction to order results by.
-        # ...
+    @staticmethod
+    def _parse_order_by_spec(
+        spec: Any, default_direction: str = "ASC"
+    ) -> Tuple[str, str]:
+        if isinstance(spec, (tuple, list)) and len(spec) == 2:
+            raw_field, raw_dir = spec
+            direction = str(raw_dir or "ASC").strip().upper()
+        else:
+            raw_field = spec
+            direction = str(default_direction or "ASC").strip().upper()
+
+        field_str = (
+            raw_field.name if hasattr(raw_field, "name") else str(raw_field).strip()
+        )
+        if field_str.startswith("-"):
+            field_str = field_str[1:].strip()
+            direction = "DESC"
+        elif field_str.startswith("+"):
+            field_str = field_str[1:].strip()
+            direction = "ASC"
+        elif " " in field_str:
+            parts = field_str.rsplit(None, 1)
+            if len(parts) == 2 and parts[1].upper() in ("ASC", "DESC"):
+                field_str = parts[0].strip()
+                direction = parts[1].upper()
+
+        if direction not in ("ASC", "DESC"):
+            direction = "ASC"
+        return field_str, direction
+
+    def order_by(self: T, field: Any, *more: Any, direction: str = "ASC") -> T:
+        """Set one or more fields and directions to order results by.
+
+        Supports:
+        - ``qs.order_by("age", "DESC")``
+        - ``qs.order_by("-priority", "created_at")``
+        - ``qs.order_by(("priority", "DESC"), ("created_at", "ASC"))``
+        - Chained ``qs.order_by("priority", "DESC").order_by("created_at", "ASC")``
         """
-        self.order_by_value = (field, direction)
+        specs: List[Tuple[str, str]] = []
+        if (
+            len(more) == 1
+            and isinstance(more[0], str)
+            and more[0].strip().upper() in ("ASC", "DESC")
+            and not isinstance(field, (tuple, list))
+        ):
+            specs.append(self._parse_order_by_spec(field, more[0].strip().upper()))
+        else:
+            raw_items: List[Any] = []
+            for item in (field, *more):
+                if isinstance(item, list):
+                    raw_items.extend(item)
+                else:
+                    raw_items.append(item)
+            for item in raw_items:
+                specs.append(self._parse_order_by_spec(item, direction))
+
+        for f_name, f_dir in specs:
+            replaced = False
+            for idx, (existing_f, _) in enumerate(self.order_by_fields):
+                if existing_f == f_name:
+                    self.order_by_fields[idx] = (f_name, f_dir)
+                    replaced = True
+                    break
+            if not replaced:
+                self.order_by_fields.append((f_name, f_dir))
+
+        if self.order_by_fields:
+            self.order_by_value = self.order_by_fields[0]
         self.order_by_raw_value = None
         return self
 
@@ -469,6 +816,7 @@ class BaseQuerySet:
         """
         self.order_by_raw_value = expression.strip()
         self.order_by_value = None
+        self.order_by_fields = []
         return self
 
     def order_by_knn(
@@ -514,6 +862,7 @@ class BaseQuerySet:
         clone._append_select_expression(expr)
         order_dir = "DESC" if normalized_metric in {"cosine", "jaccard", "pearson"} else "ASC"
         clone.order_by_value = (alias, order_dir)
+        clone.order_by_fields = [(alias, order_dir)]
         clone.order_by_raw_value = None
         clone.limit_value = k
         return clone
@@ -830,48 +1179,70 @@ class BaseQuerySet:
             elif op == "=" and isinstance(field, str) and "::" in field:
                 conditions.append(f"{field}")
             else:
-                # Determine if field is a RecordID field
-                def _field_is_record_id(field_name: str) -> bool:
+                def _resolve_field_obj(field_name: str) -> Any:
                     document_class = getattr(self, "document_class", None)
                     if not document_class or not hasattr(document_class, "_fields"):
-                        return False
+                        return None
                     field_obj = document_class._fields.get(field_name)
+                    if field_obj is not None:
+                        return field_obj
+                    for f_obj in document_class._fields.values():
+                        if getattr(f_obj, "db_field", None) == field_name:
+                            return f_obj
+                    return None
+
+                def _resolve_db_field_name(field_name: str) -> str:
+                    if field_name == "in_document":
+                        return "in"
+                    if field_name == "out_document":
+                        return "out"
+                    field_obj = _resolve_field_obj(field_name)
+                    if field_obj is not None and getattr(field_obj, "db_field", None):
+                        return str(field_obj.db_field)
+                    return field_name
+
+                # Determine if field is a RecordID / Reference / Edge endpoint field
+                def _field_is_record_id(field_name: str) -> bool:
+                    if field_name in ("id", "in", "out", "in_document", "out_document"):
+                        return True
+                    field_obj = _resolve_field_obj(field_name)
+                    if field_obj is None:
+                        return False
                     try:
                         from .fields.id import RecordIDField  # type: ignore
+                        from .fields.reference import ReferenceField, RelationField  # type: ignore
 
-                        return isinstance(field_obj, RecordIDField)
+                        return isinstance(
+                            field_obj, (RecordIDField, ReferenceField, RelationField)
+                        )
                     except Exception:
                         return False
 
-                # Special handling for RecordIDs - only for id or RecordIDField or RecordID object
-                if (
-                    field == "id"
-                    or _field_is_record_id(field)
-                    or isinstance(value, RecordID)
-                ):
-                    # Ensure RecordID is properly formatted
-                    if isinstance(value, str) and RecordIdUtils.is_valid_record_id(
-                        value
-                    ):
-                        conditions.append(f"{field} {op} {value}")
-                    elif isinstance(value, RecordID):
-                        conditions.append(f"{field} {op} {str(value)}")
-                    else:
-                        # Try to normalize the RecordID
-                        table_name = None
-                        if hasattr(self, "document_class") and self.document_class:
-                            table_name = self.document_class._get_collection_name()
-                        normalized = RecordIdUtils.normalize_record_id(
-                            value, table_name
-                        )
-                        if normalized and RecordIdUtils.is_valid_record_id(normalized):
-                            conditions.append(f"{field} {op} {normalized}")
-                        else:
-                            conditions.append(f"{field} {op} {escape_literal(value)}")
+                def _default_table_for_field(field_name: str) -> Optional[str]:
+                    field_obj = _resolve_field_obj(field_name)
+                    doc_type = getattr(field_obj, "document_type", None) or getattr(
+                        field_obj, "to_document", None
+                    )
+                    if doc_type is not None and hasattr(doc_type, "_get_collection_name"):
+                        try:
+                            # Base Document has no concrete collection unless subclassed
+                            if getattr(doc_type, "__name__", None) != "Document":
+                                return doc_type._get_collection_name()
+                        except Exception:
+                            pass
+                    if field_name == "id" and hasattr(self, "document_class") and self.document_class:
+                        return self.document_class._get_collection_name()
+                    if field_name == "id" and hasattr(self, "table_name") and self.table_name:
+                        return str(self.table_name)
+                    return None
+
+                db_field = _resolve_db_field_name(field)
+
                 # Special handling for IN and NOT IN operators
-                elif op in ("IN", "NOT IN"):
-                    # Only treat list items as record IDs if the field is a RecordID field
+                if op in ("IN", "NOT IN"):
+                    # Treat list items as record IDs if the field is an id/reference/in/out field
                     treat_items_as_ids = _field_is_record_id(field)
+                    target_table = _default_table_for_field(field)
 
                     def _is_record_id_str(s):
                         return isinstance(s, str) and RecordIdUtils.is_valid_record_id(
@@ -879,6 +1250,11 @@ class BaseQuerySet:
                         )
 
                     def _format_literal(item):
+                        if hasattr(item, "id") and not isinstance(
+                            item, (str, bytes, dict, RecordID)
+                        ):
+                            item = getattr(item, "id")
+                            return escape_record_id_str(item)
                         # Accept dicts with 'id'
                         if (
                             isinstance(item, dict)
@@ -886,15 +1262,25 @@ class BaseQuerySet:
                             and _is_record_id_str(item["id"])
                             and treat_items_as_ids
                         ):
-                            return item["id"]
+                            return escape_record_id_str(item["id"])
                         # RecordID object
-                        if isinstance(item, RecordID) and treat_items_as_ids:
-                            return str(item)
+                        if isinstance(item, RecordID):
+                            return escape_record_id_str(item)
                         # String record id
                         if _is_record_id_str(item) and treat_items_as_ids:
-                            return item
-                        # Fallback to escape_literal for proper quoting/escaping
-                        return escape_literal(item)
+                            return escape_record_id_str(item)
+                        if treat_items_as_ids and target_table and isinstance(item, (str, int)):
+                            normalized_item = RecordIdUtils.normalize_record_id(
+                                item, target_table
+                            )
+                            if normalized_item and RecordIdUtils.is_valid_record_id(
+                                normalized_item
+                            ):
+                                return escape_record_id_str(normalized_item)
+                        # Fallback to escape_literal with allow_record_id_str=False on non-id fields
+                        return escape_literal(
+                            item, allow_record_id_str=treat_items_as_ids
+                        )
 
                     if isinstance(value, (list, tuple, set)):
                         items = ", ".join(_format_literal(v) for v in value)
@@ -902,25 +1288,72 @@ class BaseQuerySet:
                     else:
                         # Single non-iterable value - still format appropriately
                         value_str = _format_literal(value)
-                    conditions.append(f"{field} {op} {value_str}")
-                elif isinstance(value, RecordID):
-                    # If value is a RecordID object but field is not RecordID-typed, quote it to be safe
-                    conditions.append(f"{field} {op} {escape_literal(str(value))}")
+                    conditions.append(f"{db_field} {op} {value_str}")
+                # Special handling for RecordIDs - for id, in/out, RecordIDField, ReferenceField, Document instance, or RecordID object
+                elif (
+                    field == "id"
+                    or _field_is_record_id(field)
+                    or isinstance(value, RecordID)
+                    or (
+                        hasattr(value, "id")
+                        and hasattr(value, "_data")
+                        and not isinstance(value, (str, bytes, dict))
+                    )
+                ):
+                    raw_val = value
+                    if hasattr(raw_val, "id") and not isinstance(
+                        raw_val, (str, bytes, dict, RecordID)
+                    ):
+                        raw_val = getattr(raw_val, "id")
+                    elif isinstance(raw_val, dict) and "id" in raw_val:
+                        raw_val = raw_val["id"]
+
+                    # Ensure RecordID is properly formatted and escaped
+                    if isinstance(raw_val, str) and RecordIdUtils.is_valid_record_id(
+                        raw_val
+                    ):
+                        conditions.append(
+                            f"{db_field} {op} {escape_record_id_str(raw_val)}"
+                        )
+                    elif isinstance(raw_val, RecordID):
+                        conditions.append(
+                            f"{db_field} {op} {escape_record_id_str(raw_val)}"
+                        )
+                    else:
+                        # Try to normalize the RecordID
+                        table_name = _default_table_for_field(field)
+                        normalized = RecordIdUtils.normalize_record_id(
+                            raw_val, table_name
+                        )
+                        if normalized and RecordIdUtils.is_valid_record_id(normalized):
+                            conditions.append(
+                                f"{db_field} {op} {escape_record_id_str(normalized)}"
+                            )
+                        else:
+                            conditions.append(
+                                f"{db_field} {op} {escape_literal(raw_val, allow_record_id_str=False)}"
+                            )
                 elif op == "STARTSWITH":
                     conditions.append(
-                        f"string::starts_with({field}, {escape_literal(value)})"
+                        f"string::starts_with({db_field}, {escape_literal(value, allow_record_id_str=False)})"
                     )
                 elif op == "ENDSWITH":
                     conditions.append(
-                        f"string::ends_with({field}, {escape_literal(value)})"
+                        f"string::ends_with({db_field}, {escape_literal(value, allow_record_id_str=False)})"
                     )
                 elif op == "CONTAINS":
                     if isinstance(value, str):
                         conditions.append(
-                            f"string::contains({field}, {escape_literal(value)})"
+                            f"string::contains({db_field}, {escape_literal(value, allow_record_id_str=False)})"
                         )
                     else:
-                        conditions.append(f"{field} CONTAINS {escape_literal(value)}")
+                        conditions.append(
+                            f"{db_field} CONTAINS {escape_literal(value, allow_record_id_str=False)}"
+                        )
+                elif op == "REGEX":
+                    conditions.append(
+                        f"string::matches({db_field}, {escape_literal(value, allow_record_id_str=False)})"
+                    )
                 elif op in (
                     "CONTAINSANY",
                     "CONTAINSALL",
@@ -930,27 +1363,34 @@ class BaseQuerySet:
                     "NONEINSIDE",
                 ):
                     # Handle new set operators
-                    conditions.append(f"{field} {op} {escape_literal(value)}")
+                    conditions.append(
+                        f"{db_field} {op} {escape_literal(value, allow_record_id_str=False)}"
+                    )
                 elif op == "SEARCH":
-                    conditions.append(f"{field} @@ {escape_literal(value)}")
+                    conditions.append(
+                        f"{db_field} @@ {escape_literal(value, allow_record_id_str=False)}"
+                    )
                 elif op == "KNN":
-                    vector_list, k_value, metric = self._normalize_knn_payload(
+                    vector_val, k_value, metric = self._normalize_knn_payload(
                         field, value
                     )
                     conditions.append(
-                        f"{field} <|{k_value},{metric}|> {escape_literal(vector_list)}"
+                        f"{db_field} <|{k_value},{metric}|> {escape_literal(vector_val)}"
                     )
                 # Special handling for URL values
                 elif isinstance(value, dict) and "__url_value__" in value:
                     # Extract the URL value and ensure it's properly quoted
                     url_value = value["__url_value__"]
-                    conditions.append(f"{field} {op} {escape_literal(url_value)}")
+                    conditions.append(
+                        f"{db_field} {op} {escape_literal(url_value, allow_record_id_str=False)}"
+                    )
                 else:
                     # Convert value to database format if we have field information
                     db_value = self._convert_value_for_query(field, value)
-                    # Always use escape_literal to ensure proper escaping of all values
-                    # This is especially important for URLs, strings with special characters, Expr vars, and RecordIDs
-                    conditions.append(f"{field} {op} {escape_literal(db_value)}")
+                    # Non-record-id fields must serialize colon-containing strings as quoted JSON strings
+                    conditions.append(
+                        f"{db_field} {op} {escape_literal(db_value, allow_record_id_str=False)}"
+                    )
         return conditions
 
     def _convert_value_for_query(self, field_name: str, value: Any) -> Any:
@@ -1015,12 +1455,34 @@ class BaseQuerySet:
         else:
             return str(id_value)
 
+    def _format_select_value_expr(self) -> Optional[str]:
+        """Format the ``SELECT VALUE <expr>`` selector if configured."""
+        sv = getattr(self, "_select_value_field", None)
+        if not sv:
+            return None
+        if any(ch in sv for ch in ("(", ")", ".", "->", "<-", " ", "[")):
+            return f"SELECT VALUE {sv}"
+        return f"SELECT VALUE {escape_identifier(sv)}"
+
     def _build_direct_record_query(self) -> Optional[str]:
         """Build optimized direct record access query if applicable.
 
         Returns:
             Optimized query string or None if not applicable
         """
+        select_val_kw = self._format_select_value_expr()
+        if select_val_kw:
+            select_kw = select_val_kw
+        elif self.select_fields:
+            select_kw = f"SELECT {', '.join(self.select_fields)}"
+        else:
+            select_kw = "SELECT *"
+
+        if self.omit_fields and not select_val_kw:
+            select_kw += f" OMIT {', '.join(self.omit_fields)}"
+
+        from_kw = "FROM ONLY" if getattr(self, "_from_only", False) else "FROM"
+
         # Handle bulk ID selection optimization
         if self._bulk_id_selection:
             if not self._bulk_id_selection:  # Empty list
@@ -1029,7 +1491,8 @@ class BaseQuerySet:
             record_ids = [
                 self._format_record_id(id_val) for id_val in self._bulk_id_selection
             ]
-            query = f"SELECT * FROM {', '.join(record_ids)}"
+            target_from_kw = from_kw if len(record_ids) == 1 else "FROM"
+            query = f"{select_kw} {target_from_kw} {', '.join(escape_record_id_str(str(r)) for r in record_ids)}"
 
             version_clause = self._build_version_clause()
             if version_clause:
@@ -1068,7 +1531,9 @@ class BaseQuerySet:
 
                 range_op = "..=" if inclusive else ".."
                 query = (
-                    f"SELECT * FROM {collection_name}:{start_num}{range_op}{end_num}"
+                    f"{select_kw} FROM {escape_identifier(str(collection_name))}:"
+                    f"{escape_record_id_part(str(start_num))}{range_op}"
+                    f"{escape_record_id_part(str(end_num))}"
                 )
             else:
                 # Fall back to WHERE clause if we can't determine collection
@@ -1120,9 +1585,14 @@ class BaseQuerySet:
         # Build ORDER BY clause
         if self.order_by_raw_value:
             clauses["ORDER BY"] = f"ORDER BY {self.order_by_raw_value}"
+        elif self.order_by_fields:
+            order_parts = [
+                f"{escape_identifier(str(f))} {d}" for f, d in self.order_by_fields
+            ]
+            clauses["ORDER BY"] = f"ORDER BY {', '.join(order_parts)}"
         elif self.order_by_value:
             field, direction = self.order_by_value
-            clauses["ORDER BY"] = f"ORDER BY {field} {direction}"
+            clauses["ORDER BY"] = f"ORDER BY {escape_identifier(str(field))} {direction}"
 
         # Build LIMIT clause
         if self.limit_value is not None:
@@ -1258,7 +1728,7 @@ class BaseQuerySet:
             id_value = kwargs["id"]
             # If it's already a full record ID (table:id format)
             if isinstance(id_value, str) and ":" in id_value:
-                query = f"SELECT * FROM {id_value}"
+                query = f"SELECT * FROM {escape_record_id_str(id_value)}"
             else:
                 # Get table name from document class if available
                 table_name = getattr(self, "document_class", None)
@@ -1268,7 +1738,10 @@ class BaseQuerySet:
                     table_name = getattr(self, "table_name", None)
 
                 if table_name:
-                    query = f"SELECT * FROM {table_name}:{id_value}"
+                    query = (
+                        f"SELECT * FROM {escape_identifier(str(table_name))}:"
+                        f"{escape_record_id_part(str(id_value))}"
+                    )
                 else:
                     # Fall back to regular filtering if we can't determine the table
                     if not self.connection.is_async():
@@ -1327,7 +1800,7 @@ class BaseQuerySet:
             id_value = kwargs["id"]
             # If it's already a full record ID (table:id format)
             if isinstance(id_value, str) and ":" in id_value:
-                query = f"SELECT * FROM {id_value}"
+                query = f"SELECT * FROM {escape_record_id_str(id_value)}"
             else:
                 # Get table name from document class if available
                 table_name = getattr(self, "document_class", None)
@@ -1337,7 +1810,10 @@ class BaseQuerySet:
                     table_name = getattr(self, "table_name", None)
 
                 if table_name:
-                    query = f"SELECT * FROM {table_name}:{id_value}"
+                    query = (
+                        f"SELECT * FROM {escape_identifier(str(table_name))}:"
+                        f"{escape_record_id_part(str(id_value))}"
+                    )
                 else:
                     # Fall back to regular filtering if we can't determine the table
                     return self._get_with_filters_sync(**kwargs)
@@ -1484,6 +1960,167 @@ class BaseQuerySet:
         """
         return self.all().__await__()
 
+    def __aiter__(self):
+        """Iterate asynchronously over query results using :meth:`stream`."""
+        return self.stream().__aiter__()
+
+    async def stream(
+        self, dereference: bool = False, raw: bool = False, **kwargs: Any
+    ):
+        """Stream query results asynchronously row-by-row."""
+        results = await self.all(dereference=dereference, raw=raw, **kwargs)
+        for item in results:
+            yield item
+
+    def stream_sync(
+        self, dereference: bool = False, raw: bool = False, **kwargs: Any
+    ):
+        """Stream query results synchronously row-by-row."""
+        results = self.all_sync(dereference=dereference, raw=raw, **kwargs)
+        for item in results:
+            yield item
+
+    iterator = stream
+    iterator_sync = stream_sync
+
+    def values_list(
+        self, *fields: Union[str, Any], flat: bool = False
+    ) -> Union[List[Any], Any]:
+        """Return query results as a list of tuples, or a flat list when ``flat=True``.
+
+        When ``len(fields) == 1`` and ``flat=True``, uses SurrealDB 3.0's native
+        ``SELECT VALUE <field>`` so the server returns scalar values directly.
+        """
+        if not self.connection.is_async():
+            return self.values_list_sync(*fields, flat=flat)
+        return self._values_list_async(*fields, flat=flat)
+
+    async def _values_list_async(
+        self, *fields: Union[str, Any], flat: bool = False
+    ) -> List[Any]:
+        if flat and len(fields) > 1:
+            raise ValueError(
+                "'flat' is not valid when values_list is called with more than one field."
+            )
+        if flat and not fields:
+            raise ValueError("'flat=True' requires specifying a field name.")
+        if flat and len(fields) == 1:
+            return await self.select_value(fields[0]).all()
+
+        field_names = [
+            f.name if hasattr(f, "name") else str(f).strip() for f in fields
+        ]
+        qs = self._clone()
+        if field_names:
+            qs.select_fields = [escape_identifier(fn) for fn in field_names]
+        rows = await qs.all(raw=True)
+        out: List[Any] = []
+        for row in rows:
+            if isinstance(row, dict):
+                if field_names:
+                    out.append(tuple(row.get(fn) for fn in field_names))
+                else:
+                    out.append(tuple(row.values()))
+            elif hasattr(row, "__dict__"):
+                d = row.__dict__
+                if field_names:
+                    out.append(tuple(d.get(fn) for fn in field_names))
+                else:
+                    out.append(tuple(d.values()))
+            else:
+                out.append((row,))
+        return out
+
+    def values_list_sync(
+        self, *fields: Union[str, Any], flat: bool = False
+    ) -> List[Any]:
+        """Synchronous version of :meth:`values_list`."""
+        if flat and len(fields) > 1:
+            raise ValueError(
+                "'flat' is not valid when values_list is called with more than one field."
+            )
+        if flat and not fields:
+            raise ValueError("'flat=True' requires specifying a field name.")
+        if flat and len(fields) == 1:
+            return self.select_value(fields[0]).all_sync()
+
+        field_names = [
+            f.name if hasattr(f, "name") else str(f).strip() for f in fields
+        ]
+        qs = self._clone()
+        if field_names:
+            qs.select_fields = [escape_identifier(fn) for fn in field_names]
+        rows = qs.all_sync(raw=True)
+        out: List[Any] = []
+        for row in rows:
+            if isinstance(row, dict):
+                if field_names:
+                    out.append(tuple(row.get(fn) for fn in field_names))
+                else:
+                    out.append(tuple(row.values()))
+            elif hasattr(row, "__dict__"):
+                d = row.__dict__
+                if field_names:
+                    out.append(tuple(d.get(fn) for fn in field_names))
+                else:
+                    out.append(tuple(d.values()))
+            else:
+                out.append((row,))
+        return out
+
+    def values(self, *fields: Union[str, Any]) -> Union[List[Dict[str, Any]], Any]:
+        """Return query results as a list of dictionaries (polyglot sync/async)."""
+        if not self.connection.is_async():
+            return self.values_sync(*fields)
+        return self._values_async(*fields)
+
+    async def _values_async(self, *fields: Union[str, Any]) -> List[Dict[str, Any]]:
+        field_names = [
+            f.name if hasattr(f, "name") else str(f).strip() for f in fields
+        ]
+        qs = self._clone()
+        if field_names:
+            qs.select_fields = [escape_identifier(fn) for fn in field_names]
+        rows = await qs.all(raw=True)
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            if isinstance(row, dict):
+                if field_names:
+                    out.append({fn: row.get(fn) for fn in field_names})
+                else:
+                    out.append(dict(row))
+            elif hasattr(row, "__dict__"):
+                d = row.__dict__
+                if field_names:
+                    out.append({fn: d.get(fn) for fn in field_names})
+                else:
+                    out.append(dict(d))
+        return out
+
+    def values_sync(self, *fields: Union[str, Any]) -> List[Dict[str, Any]]:
+        """Synchronous version of :meth:`values`."""
+        field_names = [
+            f.name if hasattr(f, "name") else str(f).strip() for f in fields
+        ]
+        qs = self._clone()
+        if field_names:
+            qs.select_fields = [escape_identifier(fn) for fn in field_names]
+        rows = qs.all_sync(raw=True)
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            if isinstance(row, dict):
+                if field_names:
+                    out.append({fn: row.get(fn) for fn in field_names})
+                else:
+                    out.append(dict(row))
+            elif hasattr(row, "__dict__"):
+                d = row.__dict__
+                if field_names:
+                    out.append({fn: d.get(fn) for fn in field_names})
+                else:
+                    out.append(dict(d))
+        return out
+
     def page(self, number: int, size: int) -> "BaseQuerySet":
         """Set pagination parameters using page number and size.
 
@@ -1611,12 +2248,15 @@ class BaseQuerySet:
         clone.limit_value = self.limit_value
         clone.start_value = self.start_value
         clone.order_by_value = self.order_by_value
+        clone.order_by_fields = self.order_by_fields.copy()
         clone.order_by_raw_value = self.order_by_raw_value
         clone.group_by_fields = self.group_by_fields.copy()
         clone.split_fields = self.split_fields.copy()
         clone.fetch_fields = self.fetch_fields.copy()
         clone._with_index = self._with_index
-        clone.select_fields = self.select_fields
+        clone.select_fields = (
+            self.select_fields.copy() if self.select_fields is not None else None
+        )
         clone.omit_fields = self.omit_fields.copy()
         clone.timeout_value = self.timeout_value
         clone.tempfiles_value = self.tempfiles_value
@@ -1628,14 +2268,18 @@ class BaseQuerySet:
         clone.sync_manager = self.sync_manager
         clone.group_by_all = self.group_by_all
         clone.distinct_value = self.distinct_value
+        clone._query_params = self._query_params.copy()
         # Copy performance optimization attributes
         clone._bulk_id_selection = self._bulk_id_selection
         clone._id_range_selection = self._id_range_selection
         clone._prefer_direct_access = self._prefer_direct_access
+        clone._select_value_field = getattr(self, "_select_value_field", None)
+        clone._from_only = getattr(self, "_from_only", False)
         # Copy traversal state
         clone._traversal_path = self._traversal_path
         clone._traversal_unique = self._traversal_unique
         clone._traversal_max_depth = self._traversal_max_depth
+        clone._from_traversal_target = getattr(self, "_from_traversal_target", None)
         clone._base_table = getattr(self, "_base_table", None)
         clone._traversal_target_is_model = getattr(
             self, "_traversal_target_is_model", False

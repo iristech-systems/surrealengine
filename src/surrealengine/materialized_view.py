@@ -11,6 +11,7 @@ from typing import Dict, List, Type, Optional, TYPE_CHECKING
 # from .document import Document
 from .query import QuerySet
 from .connection import ConnectionRegistry
+from .surrealql import escape_identifier
 
 if TYPE_CHECKING:
     from .document import Document
@@ -427,11 +428,11 @@ class MaterializedView:
         # Add the select fields
         fields = []
         if self.select_fields:
-            fields.extend(self.select_fields)
+            fields.extend(escape_identifier(str(f)) for f in self.select_fields)
 
         # Add the aggregation functions
         for field_name, aggregation in self.aggregations.items():
-            fields.append(f"{aggregation} AS {field_name}")
+            fields.append(f"{aggregation} AS {escape_identifier(str(field_name))}")
 
         # Check if there are GROUP BY fields in the query and add them to the SELECT clause
         # This is necessary because SurrealDB requires GROUP BY fields to be in the SELECT clause
@@ -602,7 +603,7 @@ class MaterializedView:
         if not connection.is_async():
             return self.execute_raw_query_sync(connection)
             
-        query = f"SELECT * FROM {self.name}"
+        query = f"SELECT * FROM {escape_identifier(str(self.name))}"
         return connection.client.query(query)
 
     def execute_raw_query_sync(self, connection=None):
@@ -618,5 +619,5 @@ class MaterializedView:
             The query results
         """
         connection = connection or ConnectionRegistry.get_default_connection()
-        query = f"SELECT * FROM {self.name}"
+        query = f"SELECT * FROM {escape_identifier(str(self.name))}"
         return connection.client.query(query)

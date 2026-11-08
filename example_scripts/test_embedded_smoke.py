@@ -284,6 +284,124 @@ async def main():
     except Exception as e:
         fail(f"ensure_metadata_tables failed: {e}")
 
+    # ── 8. v2.1.0 & SurrealDB 3.0.0 GA Features ────────────────────────
+    print()
+    print("-" * 50)
+    print("8. v2.1.0 & SurrealDB 3.0.0 GA Features")
+    print("-" * 50)
+
+    from surrealengine import (
+        DictField,
+        ListField,
+        RelationDocument,
+        TransactionError,
+        transaction,
+        transaction_sync,
+    )
+
+    class PanelDoc(Document):
+        title = StringField(required=True)
+        external_uri = StringField()
+        priority = IntField(default=0)
+        questions = ListField(field_type=DictField())
+
+        class Meta:
+            collection = "smoke_panels"
+
+    class DependsOnEdge(RelationDocument):
+        weight = IntField(default=1)
+
+        class Meta:
+            collection = "depends_on_edge"
+
+    await PanelDoc.create_table(conn, schemafull=True)
+    ok("SCHEMAFULL table with ListField(DictField()) created")
+
+    p1 = PanelDoc(
+        id="smoke_panels:panel-alpha",
+        title="Alpha",
+        external_uri="urn:panel:alpha:1",
+        priority=10,
+        questions=[{"id": "q1", "options": [{"code": "yes", "score": 5}]}],
+    )
+    await p1.save(conn)
+    p2 = PanelDoc(
+        id="smoke_panels:panel-beta",
+        title="Beta",
+        external_uri="urn:panel:beta:2",
+        priority=20,
+        questions=[{"id": "q2", "meta": {"nested": True}}],
+    )
+    await p2.save(conn)
+
+    # Colon-containing string filter & SCHEMAFULL nested dict preservation
+    found_colon = await PanelDoc.objects.using(conn).filter(
+        external_uri="urn:panel:alpha:1"
+    ).first()
+    assert found_colon is not None and found_colon.questions[0]["options"][0]["score"] == 5
+    ok("Colon-containing string filter & SCHEMAFULL nested array dicts work")
+
+    # partial_update
+    await p1.partial_update(conn, set_fields={"priority": 20})
+    await p1.partial_update(
+        conn,
+        {"external_uri": "urn:panel:p1-updated"},
+        mode="merge",
+    )
+    await p1.refresh(conn)
+    assert p1.priority == 20 and p1.external_uri == "urn:panel:p1-updated"
+    ok("partial_update (with set and merge modes) works")
+
+    # Edge helpers & multi-hop traversal
+    await DependsOnEdge.create_relation(p1, p2, weight=3)
+    assert await DependsOnEdge.exists_between(p1, p2, connection=conn) is True
+    traversed = await p1.traverse_from(conn).out("depends_on_edge", "smoke_panels").all()
+    assert len(traversed) == 1 and traversed[0].title == "Beta"
+    ok("Edge existence & multi-hop graph traversal work")
+
+    # where_raw + bind, compound order_by, stream, select_value, from_only, values_list
+    raw_filtered = await (
+        PanelDoc.objects.using(conn)
+        .where_raw("priority >= $min_p", min_p=15)
+        .order_by("-priority", "title")
+        .values_list("title", flat=True)
+    )
+    assert raw_filtered == ["Alpha", "Beta"]
+    ok("where_raw + bind, compound order_by, and values_list(flat=True) work")
+
+    streamed_titles = [
+        doc.title async for doc in PanelDoc.objects.using(conn).order_by("title", "ASC")
+    ]
+    assert streamed_titles == ["Alpha", "Beta"]
+    ok("QuerySet async streaming (__aiter__ / stream) works")
+
+    only_doc = await PanelDoc.objects.using(conn).get_many(["panel-alpha"]).from_only().first()
+    assert only_doc is not None and only_doc.title == "Alpha"
+    ok("SELECT ... FROM ONLY (.from_only()) works")
+
+    # Buffered transaction with parameterized query, relate, and select read-guard
+    async with transaction(conn):
+        await conn.client.query(
+            "UPDATE smoke_panels:`panel-alpha` SET priority += $delta",
+            {"delta": 10},
+        )
+        await conn.client.relate(
+            "smoke_panels:panel-beta", "depends_on_edge", "smoke_panels:panel-alpha", {"weight": 9}
+        )
+        try:
+            conn.client.select("smoke_panels:panel-alpha")
+            fail("select() inside buffered transaction should raise TransactionError")
+        except TransactionError:
+            pass
+    await p1.refresh(conn)
+    assert p1.priority == 30
+    ok("Buffered transaction (parameterized query, relate, select guard) works")
+
+    # Sync buffered transaction check
+    with transaction_sync(conn_sync):
+        conn_sync.client.create("sync_txn_acct", {"id": "a1", "balance": 100})
+    ok("Sync buffered transaction works")
+
     # ── Summary ────────────────────────────────────────────────────────
     print()
     print("=" * 50)

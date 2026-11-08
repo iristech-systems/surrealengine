@@ -173,12 +173,21 @@ def split_query_on_from(query_str: str) -> tuple[str, str]:
 
 
 def strip_record_id_brackets(id_part: str) -> str:
-    """Strip one layer of SurrealQL angle-bracket wrapping from a record id.
+    """Strip one layer of SurrealQL identifier wrapping from a record id.
 
-    ``'⟨abc⟩'`` becomes ``'abc'``; anything else is returned unchanged.
+    Since SurrealDB 2.6.0 - and the 3.0.1 SDKs - ``str(RecordID(...))`` renders
+    a record id with backtick delimiters (``users:`john-doe```), doubling a
+    backtick to escape one. Text written with the older angle brackets is still
+    parsed, so both spellings are unwrapped here.
+
+    ``'⟨abc⟩'`` / ``'users:`abc`'`` become ``'abc'``; anything else is returned
+    unchanged.
     """
     if len(id_part) >= 2 and id_part.startswith("⟨") and id_part.endswith("⟩"):
         return id_part[1:-1]
+    if len(id_part) >= 2 and id_part.startswith("`") and id_part.endswith("`"):
+        inner = id_part[1:-1].replace("``", "`")
+        return inner
     return id_part
 
 

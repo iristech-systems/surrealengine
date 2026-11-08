@@ -135,7 +135,16 @@ from .query import QuerySet, RelationQuerySet
 from .query_expressions import Q, QueryExpression
 from .aggregation import AggregationPipeline
 from .expr import Expr
-from .surrealql import escape_identifier, escape_literal
+from .surrealql import (
+    build_partial_update_statement,
+    escape_identifier,
+    escape_literal,
+    escape_record_id,
+    escape_record_id_part,
+    escape_record_id_str,
+    format_traversal_path,
+    resolve_record_target,
+)
 from .record_id_utils import RecordIdUtils
 from surrealdb import RecordID
 from .schema import (
@@ -186,7 +195,7 @@ from .sync_manager import (
 # For backward compatibility
 SurrealEngineConnection = SurrealEngineAsyncConnection
 
-__version__ = "2.0.1"
+__version__ = "2.1.0"
 __all__ = [
     "SurrealEngine",
     "SurrealEngineAsyncConnection",
@@ -273,8 +282,14 @@ __all__ = [
     "parse_datatables_params",
     "format_datatables_response",
     # SurrealQL helpers
+    "build_partial_update_statement",
     "escape_identifier",
     "escape_literal",
+    "escape_record_id",
+    "escape_record_id_part",
+    "escape_record_id_str",
+    "format_traversal_path",
+    "resolve_record_target",
     # Context management
     "using_connection",
     "get_active_connection",

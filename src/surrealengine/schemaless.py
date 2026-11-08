@@ -4,6 +4,12 @@ from typing import Any, Dict, List, Optional, Union, Callable
 from .exceptions import DoesNotExist
 from surrealdb import RecordID
 from .base_query import BaseQuerySet
+from .surrealql import (
+    escape_identifier,
+    escape_literal,
+    escape_record_id,
+    escape_record_id_str,
+)
 
 # Set up logging
 logger = logging.getLogger(__name__)
@@ -46,10 +52,38 @@ class SchemalessQuerySet(BaseQuerySet):
             List of results, either document instances or SimpleNamespace objects
         """
         query = self._build_query()
-        results = await self.connection.client.query(query)
+        if self._query_params:
+            results = await self.connection.client.query(query, self._query_params)
+        else:
+            results = await self.connection.client.query(query)
 
-        if not results or not results[0]:
+        if not results:
             return []
+        first_elem = results[0] if isinstance(results, list) else results
+        if isinstance(first_elem, list):
+            rows = first_elem
+        elif isinstance(results, list):
+            rows = [r for r in results if r is not None]
+        else:
+            rows = [results]
+        if not rows:
+            return []
+
+        if getattr(self, "_select_value_field", None) or kwargs.get("raw"):
+            return rows
+
+        if self.distinct_value == "*":
+            seen_keys = set()
+            deduped = []
+            for doc in rows:
+                try:
+                    key = json.dumps(doc, sort_keys=True, default=str)
+                except Exception:
+                    key = str(doc)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    deduped.append(doc)
+            rows = deduped
 
         # If we have a document class in the connection's database mapping, use it
         from .document import Document  # Import at the top of the file
@@ -64,15 +98,15 @@ class SchemalessQuerySet(BaseQuerySet):
 
         # Process results based on whether we found a matching document class
         processed_results: List[Any] = []
-        if doc_class:
-            for doc_data in results:  # results[0] contains the actual data
+        if doc_class and not (self.distinct_value and self.distinct_value != "*"):
+            for doc_data in rows:
                 instance = doc_class.from_db(doc_data)
                 processed_results.append(instance)
         else:
             # If no matching document class, create dynamic objects
             from types import SimpleNamespace
 
-            for doc_data in results:
+            for doc_data in rows:
                 # Check if doc_data is a dictionary, if not try to convert or skip
                 if isinstance(doc_data, dict):
                     instance = SimpleNamespace(**doc_data)
@@ -99,10 +133,38 @@ class SchemalessQuerySet(BaseQuerySet):
             List of results, either document instances or SimpleNamespace objects
         """
         query = self._build_query()
-        results = self.connection.client.query(query)
+        if self._query_params:
+            results = self.connection.client.query(query, self._query_params)
+        else:
+            results = self.connection.client.query(query)
 
-        if not results or not results[0]:
+        if not results:
             return []
+        first_elem = results[0] if isinstance(results, list) else results
+        if isinstance(first_elem, list):
+            rows = first_elem
+        elif isinstance(results, list):
+            rows = [r for r in results if r is not None]
+        else:
+            rows = [results]
+        if not rows:
+            return []
+
+        if getattr(self, "_select_value_field", None) or kwargs.get("raw"):
+            return rows
+
+        if self.distinct_value == "*":
+            seen_keys = set()
+            deduped = []
+            for doc in rows:
+                try:
+                    key = json.dumps(doc, sort_keys=True, default=str)
+                except Exception:
+                    key = str(doc)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    deduped.append(doc)
+            rows = deduped
 
         # If we have a document class in the connection's database mapping, use it
         from .document import Document  # Import at the top of the file
@@ -116,17 +178,16 @@ class SchemalessQuerySet(BaseQuerySet):
                 break
 
         # Process results based on whether we found a matching document class
-        # Process results based on whether we found a matching document class
         processed_results: List[Any] = []
-        if doc_class:
-            for doc_data in results:  # results[0] contains the actual data
+        if doc_class and not (self.distinct_value and self.distinct_value != "*"):
+            for doc_data in rows:
                 instance = doc_class.from_db(doc_data)
                 processed_results.append(instance)
         else:
             # If no matching document class, create dynamic objects
             from types import SimpleNamespace
 
-            for doc_data in results:
+            for doc_data in rows:
                 # Check if doc_data is a dictionary, if not try to convert or skip
                 if isinstance(doc_data, dict):
                     instance = SimpleNamespace(**doc_data)
@@ -158,7 +219,7 @@ class SchemalessQuerySet(BaseQuerySet):
         # Special handling for ID-based lookup
         if len(kwargs) == 1 and "id" in kwargs:
             id_value = kwargs["id"]
-            # Normalize (handles RecordID, 'table:id', 'table:⟨id⟩', bare ids)
+            # Normalize (handles RecordID, 'table:id', 'table:`id`', bare ids)
             from .utils.parsing import to_record_id
 
             record = to_record_id(id_value, self.table_name)
@@ -200,7 +261,7 @@ class SchemalessQuerySet(BaseQuerySet):
         # Special handling for ID-based lookup
         if len(kwargs) == 1 and "id" in kwargs:
             id_value = kwargs["id"]
-            # Normalize (handles RecordID, 'table:id', 'table:⟨id⟩', bare ids)
+            # Normalize (handles RecordID, 'table:id', 'table:`id`', bare ids)
             from .utils.parsing import to_record_id
 
             record = to_record_id(id_value, self.table_name)
@@ -232,7 +293,31 @@ class SchemalessQuerySet(BaseQuerySet):
         Returns:
             The query string
         """
-        query = f"SELECT * FROM {self.table_name}"
+        distinct_fields: List[str] = []
+        if self.distinct_value and self.distinct_value != "*":
+            distinct_fields = [
+                escape_identifier(f.strip())
+                for f in self.distinct_value.split(",")
+                if f.strip()
+            ]
+
+        select_val_kw = self._format_select_value_expr()
+        if select_val_kw:
+            select_prefix = select_val_kw
+        elif distinct_fields and not self.select_fields:
+            select_prefix = f"SELECT {', '.join(distinct_fields)}"
+        elif self.select_fields:
+            select_prefix = f"SELECT {', '.join(self.select_fields)}"
+        else:
+            select_prefix = "SELECT *"
+
+        if self._from_traversal_target:
+            from_target = self._from_traversal_target
+        else:
+            from_target = escape_identifier(str(self.table_name))
+
+        from_kw = "FROM ONLY" if getattr(self, "_from_only", False) else "FROM"
+        query = f"{select_prefix} {from_kw} {from_target}"
 
         version_clause = self._build_version_clause()
         if version_clause:
@@ -246,11 +331,11 @@ class SchemalessQuerySet(BaseQuerySet):
                     # Handle record IDs specially
                     if ":" in value:
                         # Full record ID format (table:id)
-                        processed_query_parts.append(("id", "=", value))
+                        processed_query_parts.append(("id", "=", escape_record_id_str(value)))
                     else:
                         # Short ID format (just id)
                         processed_query_parts.append(
-                            ("id", "=", f"{self.table_name}:{value}")
+                            ("id", "=", escape_record_id(str(self.table_name), value))
                         )
                 else:
                     processed_query_parts.append((field, op, value))
@@ -267,11 +352,108 @@ class SchemalessQuerySet(BaseQuerySet):
 
         # Add other clauses from _build_clauses
         clauses = self._build_clauses()
+        if (
+            getattr(self, "_from_only", False)
+            and "LIMIT" not in clauses
+            and not self._from_traversal_target
+            and ":" not in str(self.table_name)
+        ):
+            clauses["LIMIT"] = "LIMIT 1"
+        if distinct_fields and "GROUP BY" not in clauses:
+            query += f" GROUP BY {', '.join(distinct_fields)}"
         for clause_name, clause_sql in clauses.items():
             if clause_name != "WHERE":  # WHERE clause is already handled
                 query += f" {clause_sql}"
 
         return query
+
+    def traverse_from(
+        self,
+        start_record: Any,
+        *hops: Any,
+        path: Optional[str] = None,
+        direction: str = "out",
+    ) -> "SchemalessQuerySet":
+        """Configure the FROM target to traverse from ``start_record`` across arrow hops."""
+        from .surrealql import format_traversal_path, resolve_record_target
+
+        clone = self._clone()
+        escaped_start = resolve_record_target(start_record, table=self.table_name)
+        if path is not None:
+            arrow_path = path.strip()
+        elif hops:
+            arrow_path = format_traversal_path(*hops, direction=direction)
+        else:
+            arrow_path = ""
+        clone._from_traversal_target = f"{escaped_start}{arrow_path}"
+        return clone
+
+    def distinct_values(self, *fields: str) -> Union[List[Any], Any]:
+        """Return distinct values for the requested field(s) (polyglot)."""
+        if not self.connection.is_async():
+            return self.distinct_values_sync(*fields)
+        return self._distinct_values_async(*fields)
+
+    async def _distinct_values_async(self, *fields: str) -> List[Any]:
+        target_fields = (
+            list(fields)
+            if fields
+            else [
+                f.strip()
+                for f in (self.distinct_value or "").split(",")
+                if f.strip() and f.strip() != "*"
+            ]
+        )
+        if not target_fields:
+            raise ValueError("distinct_values() requires at least one field name")
+        qs = self.distinct(*target_fields) if fields else self._clone()
+        query = qs._build_query()
+        if qs._query_params:
+            raw = await qs.connection.client.query(query, qs._query_params)
+        else:
+            raw = await qs.connection.client.query(query)
+        if not raw:
+            return []
+        first_elem = raw[0] if isinstance(raw, list) else raw
+        rows = first_elem if isinstance(first_elem, list) else raw
+        if len(target_fields) == 1:
+            fname = target_fields[0]
+            return [row.get(fname) if isinstance(row, dict) else row for row in rows]
+        return [
+            {f: row.get(f) for f in target_fields} if isinstance(row, dict) else row
+            for row in rows
+        ]
+
+    def distinct_values_sync(self, *fields: str) -> List[Any]:
+        """Return distinct values for the requested field(s) synchronously."""
+        target_fields = (
+            list(fields)
+            if fields
+            else [
+                f.strip()
+                for f in (self.distinct_value or "").split(",")
+                if f.strip() and f.strip() != "*"
+            ]
+        )
+        if not target_fields:
+            raise ValueError("distinct_values() requires at least one field name")
+        qs = self.distinct(*target_fields) if fields else self._clone()
+        query = qs._build_query()
+        if qs._query_params:
+            raw = qs.connection.client.query(query, qs._query_params)
+        else:
+            raw = qs.connection.client.query(query)
+        if not raw:
+            return []
+        first_elem = raw[0] if isinstance(raw, list) else raw
+        rows = first_elem if isinstance(first_elem, list) else raw
+        if len(target_fields) == 1:
+            fname = target_fields[0]
+            return [row.get(fname) if isinstance(row, dict) else row for row in rows]
+        return [
+            {f: row.get(f) for f in target_fields} if isinstance(row, dict) else row
+            for row in rows
+        ]
 
     async def bulk_create(
         self,
@@ -307,7 +489,7 @@ class SchemalessQuerySet(BaseQuerySet):
             from .document import serialize_db_safe
 
             batch = [serialize_db_safe(doc) for doc in batch]
-            query = f"INSERT INTO {self.table_name} $batch;"
+            query = f"INSERT INTO {escape_identifier(str(self.table_name))} $batch;"
 
             # Execute batch insert
             try:
@@ -370,7 +552,7 @@ class SchemalessQuerySet(BaseQuerySet):
             from .document import serialize_db_safe
 
             batch = [serialize_db_safe(doc) for doc in batch]
-            query = f"INSERT INTO {self.table_name} $batch;"
+            query = f"INSERT INTO {escape_identifier(str(self.table_name))} $batch;"
 
             # Execute batch insert
             try:
@@ -467,14 +649,20 @@ class SchemalessTable:
                 # Assume it's from the current table
                 to_record = RecordID(self.name, to_id)
 
-        # Construct the relation query using the RecordID objects
-        query = f"RELATE {from_record}->{relation}->{to_record}"
+        # Construct the relation query using escaped record IDs and relation name
+        query = (
+            f"RELATE {escape_record_id_str(from_record)}"
+            f"->{escape_identifier(str(relation))}->"
+            f"{escape_record_id_str(to_record)}"
+        )
 
         # Add attributes if provided
         if attrs:
             from .document import _serialize_for_surreal as _ser
 
-            attrs_str = ", ".join([f"{k}: {_ser(v)}" for k, v in attrs.items()])
+            attrs_str = ", ".join(
+                [f"{escape_identifier(str(k))}: {_ser(v)}" for k, v in attrs.items()]
+            )
             query += f" CONTENT {{ {attrs_str} }}"
 
         result = await self.connection.client.query(query)
@@ -530,14 +718,20 @@ class SchemalessTable:
                 # Assume it's from the current table
                 to_record = RecordID(self.name, to_id)
 
-        # Construct the relation query using the RecordID objects
-        query = f"RELATE {from_record}->{relation}->{to_record}"
+        # Construct the relation query using escaped record IDs and relation name
+        query = (
+            f"RELATE {escape_record_id_str(from_record)}"
+            f"->{escape_identifier(str(relation))}->"
+            f"{escape_record_id_str(to_record)}"
+        )
 
         # Add attributes if provided
         if attrs:
             from .document import _serialize_for_surreal as _ser
 
-            attrs_str = ", ".join([f"{k}: {_ser(v)}" for k, v in attrs.items()])
+            attrs_str = ", ".join(
+                [f"{escape_identifier(str(k))}: {_ser(v)}" for k, v in attrs.items()]
+            )
             query += f" CONTENT {{ {attrs_str} }}"
 
         result = self.connection.client.query(query)
@@ -584,18 +778,25 @@ class SchemalessTable:
         # Construct the graph traversal query using the correct SurrealQL syntax
         if target_table:
             # When we want to get the target records
-            query = f"SELECT * FROM {target_table} WHERE ->{relation}->{from_record}"
+            query = (
+                f"SELECT * FROM {escape_identifier(str(target_table))} "
+                f"WHERE ->{escape_identifier(str(relation))}->"
+                f"{escape_record_id_str(str(from_record))}"
+            )
         else:
             # When we just want the relations
-            query = f"SELECT id, ->{relation}->? as related FROM {from_record}"
+            query = (
+                f"SELECT id, ->{escape_identifier(str(relation))}->? as related "
+                f"FROM {escape_record_id_str(str(from_record))}"
+            )
 
         # Add additional filters if provided
         if filters:
             conditions = []
             for field, value in filters.items():
-                from .surrealql import escape_literal
-
-                conditions.append(f"{field} = {escape_literal(value)}")
+                conditions.append(
+                    f"{escape_identifier(str(field))} = {escape_literal(value)}"
+                )
 
             if target_table:
                 query += f" AND {' AND '.join(conditions)}"
@@ -655,18 +856,25 @@ class SchemalessTable:
         # Construct the graph traversal query using the correct SurrealQL syntax
         if target_table:
             # When we want to get the target records
-            query = f"SELECT * FROM {target_table} WHERE ->{relation}->{from_record}"
+            query = (
+                f"SELECT * FROM {escape_identifier(str(target_table))} "
+                f"WHERE ->{escape_identifier(str(relation))}->"
+                f"{escape_record_id_str(str(from_record))}"
+            )
         else:
             # When we just want the relations
-            query = f"SELECT id, ->{relation}->? as related FROM {from_record}"
+            query = (
+                f"SELECT id, ->{escape_identifier(str(relation))}->? as related "
+                f"FROM {escape_record_id_str(str(from_record))}"
+            )
 
         # Add additional filters if provided
         if filters:
             conditions = []
             for field, value in filters.items():
-                from .surrealql import escape_literal
-
-                conditions.append(f"{field} = {escape_literal(value)}")
+                conditions.append(
+                    f"{escape_identifier(str(field))} = {escape_literal(value)}"
+                )
 
             if target_table:
                 query += f" AND {' AND '.join(conditions)}"
@@ -734,9 +942,10 @@ class SchemalessTable:
                 to_record = f"{self.name}:{to_id}"
 
         # Query the relation first
-        from .surrealql import escape_literal
-
-        relation_query = f"SELECT id FROM {relation} WHERE in = {escape_literal(from_record)} AND out = {escape_literal(to_record)}"
+        relation_query = (
+            f"SELECT id FROM {escape_identifier(str(relation))} "
+            f"WHERE in = {escape_record_id_str(str(from_record))} AND out = {escape_record_id_str(str(to_record))}"
+        )
         relation_result = await self.connection.client.query(relation_query)
 
         if not relation_result or not relation_result[0]:
@@ -745,14 +954,14 @@ class SchemalessTable:
 
         # Get relation ID and update
         relation_id = relation_result[0][0]["id"]
-        update_query = f"UPDATE {relation_id} SET"
+        update_query = f"UPDATE {escape_record_id_str(str(relation_id))} SET"
 
         # Add attributes
         updates = []
         from .document import _serialize_for_surreal as _ser
 
         for key, value in attrs.items():
-            updates.append(f" {key} = {_ser(value)}")
+            updates.append(f" {escape_identifier(str(key))} = {_ser(value)}")
 
         update_query += ",".join(updates)
 
@@ -807,9 +1016,10 @@ class SchemalessTable:
                 to_record = f"{self.name}:{to_id}"
 
         # Query the relation first
-        from .surrealql import escape_literal
-
-        relation_query = f"SELECT id FROM {relation} WHERE in = {escape_literal(from_record)} AND out = {escape_literal(to_record)}"
+        relation_query = (
+            f"SELECT id FROM {escape_identifier(str(relation))} "
+            f"WHERE in = {escape_record_id_str(str(from_record))} AND out = {escape_record_id_str(str(to_record))}"
+        )
         relation_result = self.connection.client.query(relation_query)
 
         if not relation_result or not relation_result[0]:
@@ -818,14 +1028,14 @@ class SchemalessTable:
 
         # Get relation ID and update
         relation_id = relation_result[0][0]["id"]
-        update_query = f"UPDATE {relation_id} SET"
+        update_query = f"UPDATE {escape_record_id_str(str(relation_id))} SET"
 
         # Add attributes
         updates = []
         from .document import _serialize_for_surreal as _ser
 
         for key, value in attrs.items():
-            updates.append(f" {key} = {_ser(value)}")
+            updates.append(f" {escape_identifier(str(key))} = {_ser(value)}")
 
         update_query += ",".join(updates)
 
@@ -880,14 +1090,16 @@ class SchemalessTable:
                     to_record = f"{self.name}:{to_id}"
 
             # Delete specific relation
-            from .surrealql import escape_literal
-
-            query = f"DELETE FROM {relation} WHERE in = {escape_literal(from_record)} AND out = {escape_literal(to_record)}"
+            query = (
+                f"DELETE FROM {escape_identifier(str(relation))} "
+                f"WHERE in = {escape_record_id_str(str(from_record))} AND out = {escape_record_id_str(str(to_record))}"
+            )
         else:
             # Delete all relations from this record
-            from .surrealql import escape_literal
-
-            query = f"DELETE FROM {relation} WHERE in = {escape_literal(from_record)}"
+            query = (
+                f"DELETE FROM {escape_identifier(str(relation))} "
+                f"WHERE in = {escape_record_id_str(str(from_record))}"
+            )
 
         result = await self.connection.client.query(query)
 
@@ -940,14 +1152,16 @@ class SchemalessTable:
                     to_record = f"{self.name}:{to_id}"
 
             # Delete specific relation
-            from .surrealql import escape_literal
-
-            query = f"DELETE FROM {relation} WHERE in = {escape_literal(from_record)} AND out = {escape_literal(to_record)}"
+            query = (
+                f"DELETE FROM {escape_identifier(str(relation))} "
+                f"WHERE in = {escape_record_id_str(str(from_record))} AND out = {escape_record_id_str(str(to_record))}"
+            )
         else:
             # Delete all relations from this record
-            from .surrealql import escape_literal
-
-            query = f"DELETE FROM {relation} WHERE in = {escape_literal(from_record)}"
+            query = (
+                f"DELETE FROM {escape_identifier(str(relation))} "
+                f"WHERE in = {escape_record_id_str(str(from_record))}"
+            )
 
         result = self.connection.client.query(query)
 
@@ -975,20 +1189,23 @@ class SchemalessTable:
             analyzer: Analyzer to use for search indexes
             comment: Optional comment for the index
         """
-        fields_str = ", ".join(fields)
+        fields_str = ", ".join(escape_identifier(str(f)) for f in fields)
 
         # Build the index definition
-        query = f"DEFINE INDEX {index_name} ON {self.name} FIELDS {fields_str}"
+        query = (
+            f"DEFINE INDEX {escape_identifier(str(index_name))} "
+            f"ON {escape_identifier(str(self.name))} FIELDS {fields_str}"
+        )
 
         # Add index type
         if unique:
             query += " UNIQUE"
         elif search and analyzer:
-            query += f" FULLTEXT ANALYZER {analyzer}"
+            query += f" FULLTEXT ANALYZER {escape_identifier(str(analyzer))}"
 
         # Add comment if provided
         if comment:
-            query += f" COMMENT '{comment}'"
+            query += f" COMMENT {escape_literal(comment)}"
 
         # Execute the query
         from .connection import _maybe_span  # lazy import to avoid cycles
@@ -1025,20 +1242,23 @@ class SchemalessTable:
             analyzer: Analyzer to use for search indexes
             comment: Optional comment for the index
         """
-        fields_str = ", ".join(fields)
+        fields_str = ", ".join(escape_identifier(str(f)) for f in fields)
 
         # Build the index definition
-        query = f"DEFINE INDEX {index_name} ON {self.name} FIELDS {fields_str}"
+        query = (
+            f"DEFINE INDEX {escape_identifier(str(index_name))} "
+            f"ON {escape_identifier(str(self.name))} FIELDS {fields_str}"
+        )
 
         # Add index type
         if unique:
             query += " UNIQUE"
         elif search and analyzer:
-            query += f" FULLTEXT ANALYZER {analyzer}"
+            query += f" FULLTEXT ANALYZER {escape_identifier(str(analyzer))}"
 
         # Add comment if provided
         if comment:
-            query += f" COMMENT '{comment}'"
+            query += f" COMMENT {escape_literal(comment)}"
 
         # Execute the query
         from .connection import _maybe_span  # lazy import to avoid cycles
@@ -1270,6 +1490,156 @@ class SchemalessTable:
             otherwise returns the count of created documents
         """
         return self.objects.bulk_create_sync(documents, batch_size, return_documents)
+
+    async def partial_update(
+        self,
+        record_id: Any,
+        data: Optional[Dict[str, Any]] = None,
+        *,
+        mode: str = "set",
+        returning: Optional[str] = "after",
+        **fields: Any,
+    ) -> Any:
+        """Perform a targeted partial update on a single record in this table asynchronously."""
+        from .surrealql import build_partial_update_statement
+        from .document import serialize_db_safe
+
+        merged: Any = data
+        if fields:
+            if merged is None:
+                merged = dict(fields)
+            elif isinstance(merged, dict):
+                merged = {**merged, **fields}
+        if isinstance(merged, dict):
+            from .expr import Expr
+
+            serialized = {
+                k: (v if isinstance(v, Expr) else serialize_db_safe(v))
+                for k, v in merged.items()
+            }
+        else:
+            serialized = serialize_db_safe(merged)
+
+        sql, params = build_partial_update_statement(
+            record_id,
+            serialized,
+            table_name=self.name,
+            mode=mode,
+            returning=returning,
+        )
+        raw = await self.connection.client.query(sql, params)
+        if returning and returning.upper() == "NONE":
+            return None
+        if raw and isinstance(raw, list):
+            first = raw[0]
+            if isinstance(first, list):
+                return first[0] if first else None
+            return first
+        return raw
+
+    def partial_update_sync(
+        self,
+        record_id: Any,
+        data: Optional[Dict[str, Any]] = None,
+        *,
+        mode: str = "set",
+        returning: Optional[str] = "after",
+        **fields: Any,
+    ) -> Any:
+        """Perform a targeted partial update on a single record in this table synchronously."""
+        from .surrealql import build_partial_update_statement
+        from .document import serialize_db_safe
+
+        merged: Any = data
+        if fields:
+            if merged is None:
+                merged = dict(fields)
+            elif isinstance(merged, dict):
+                merged = {**merged, **fields}
+        if isinstance(merged, dict):
+            from .expr import Expr
+
+            serialized = {
+                k: (v if isinstance(v, Expr) else serialize_db_safe(v))
+                for k, v in merged.items()
+            }
+        else:
+            serialized = serialize_db_safe(merged)
+
+        sql, params = build_partial_update_statement(
+            record_id,
+            serialized,
+            table_name=self.name,
+            mode=mode,
+            returning=returning,
+        )
+        raw = self.connection.client.query(sql, params)
+        if returning and returning.upper() == "NONE":
+            return None
+        if raw and isinstance(raw, list):
+            first = raw[0]
+            if isinstance(first, list):
+                return first[0] if first else None
+            return first
+        return raw
+
+    async def relation_exists(
+        self,
+        from_id: Union[str, RecordID],
+        relation: str,
+        to_id: Optional[Union[str, RecordID]] = None,
+        **attrs: Any,
+    ) -> bool:
+        """Return True if a relation edge exists from ``from_id`` (optionally to ``to_id``) asynchronously."""
+        from .surrealql import resolve_record_target
+
+        from_sql = resolve_record_target(from_id, table_name=self.name)
+        conditions = [f"in = {from_sql}"]
+        if to_id is not None:
+            to_sql = resolve_record_target(to_id, table_name=self.name)
+            conditions.append(f"out = {to_sql}")
+        for k, v in attrs.items():
+            conditions.append(f"{escape_identifier(str(k))} = {escape_literal(v)}")
+        query = (
+            f"SELECT id FROM {escape_identifier(str(relation))} "
+            f"WHERE {' AND '.join(conditions)} LIMIT 1"
+        )
+        result = await self.connection.client.query(query)
+        if result and isinstance(result, list):
+            first = result[0]
+            if isinstance(first, list):
+                return bool(first)
+            return bool(first)
+        return False
+
+    def relation_exists_sync(
+        self,
+        from_id: Union[str, RecordID],
+        relation: str,
+        to_id: Optional[Union[str, RecordID]] = None,
+        **attrs: Any,
+    ) -> bool:
+        """Return True if a relation edge exists from ``from_id`` (optionally to ``to_id``) synchronously."""
+        from .surrealql import resolve_record_target
+
+        from_sql = resolve_record_target(from_id, table_name=self.name)
+        conditions = [f"in = {from_sql}"]
+        if to_id is not None:
+            to_sql = resolve_record_target(to_id, table_name=self.name)
+            conditions.append(f"out = {to_sql}")
+        for k, v in attrs.items():
+            conditions.append(f"{escape_identifier(str(k))} = {escape_literal(v)}")
+        query = (
+            f"SELECT id FROM {escape_identifier(str(relation))} "
+            f"WHERE {' AND '.join(conditions)} LIMIT 1"
+        )
+        result = self.connection.client.query(query)
+        if result and isinstance(result, list):
+            first = result[0]
+            if isinstance(first, list):
+                return bool(first)
+            return bool(first)
+        return False
 
 
 class SurrealEngine:

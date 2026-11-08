@@ -170,11 +170,12 @@ def _generate_field_statements(
     try:
         from .fields.scalar import StringField, NumberField
         from .fields.specialized import ChoiceField
+        from .fields.additional import OptionField
         from .fields.embedded import EmbeddedField
-        from .fields.collection import DictField
+        from .fields.collection import DictField, ListField, SetField
     except ImportError:
         # Should not happen within the package
-        StringField = NumberField = ChoiceField = EmbeddedField = DictField = None  # type: ignore
+        StringField = NumberField = ChoiceField = OptionField = EmbeddedField = DictField = ListField = SetField = None  # type: ignore
 
     if StringField and isinstance(field, StringField):
         if getattr(field, "min_length", None) is not None:
@@ -246,14 +247,12 @@ def _generate_field_statements(
 
     # 2. Recursively define sub-fields for EmbeddedDocument
     if EmbeddedField and isinstance(field, EmbeddedField):
-        # Allow flexible schema for embedded documents?
-        # Maybe add a FLEXIBLE option to EmbeddedField later.
-
-        # Iterate over fields of the embedded document
         embedded_doc_cls = field.document_type
-        # We need to access _fields of the EmbeddedDocument class
+        id_field = getattr(embedded_doc_cls, "_meta", {}).get("id_field", "id")
         if hasattr(embedded_doc_cls, "_fields"):
             for sub_name, sub_field in embedded_doc_cls._fields.items():
+                if sub_name == id_field:
+                    continue
                 sub_path = f"{current_path}.{sub_field.db_field or sub_name}"
                 _generate_field_statements(
                     table, sub_path, sub_field, document_class, statements
@@ -267,6 +266,43 @@ def _generate_field_statements(
             _generate_field_statements(
                 table, sub_path, sub_field, document_class, statements
             )
+
+    # 4. Wildcard element definitions for ListField / SetField wrapping DictField or EmbeddedField
+    if (
+        ListField
+        and SetField
+        and isinstance(field, (ListField, SetField))
+        and getattr(field, "field_type", None) is not None
+    ):
+        inner = field.field_type
+        if OptionField and isinstance(inner, OptionField) and getattr(inner, "field_type", None):
+            inner = inner.field_type
+        if DictField and isinstance(inner, DictField):
+            flex_suffix = " FLEXIBLE" if getattr(inner, "flexible", True) else ""
+            statements.append(
+                f"DEFINE FIELD OVERWRITE {current_path}.* ON {table} TYPE object{flex_suffix};"
+            )
+            if getattr(inner, "schema", None):
+                for key, sub_field in inner.schema.items():
+                    sub_path = f"{current_path}.*.{key}"
+                    _generate_field_statements(
+                        table, sub_path, sub_field, document_class, statements
+                    )
+        elif EmbeddedField and isinstance(inner, EmbeddedField):
+            flex_suffix = " FLEXIBLE" if getattr(inner, "flexible", False) else ""
+            statements.append(
+                f"DEFINE FIELD OVERWRITE {current_path}.* ON {table} TYPE object{flex_suffix};"
+            )
+            embedded_doc_cls = inner.document_type
+            id_field = getattr(embedded_doc_cls, "_meta", {}).get("id_field", "id")
+            if hasattr(embedded_doc_cls, "_fields"):
+                for sub_name, sub_field in embedded_doc_cls._fields.items():
+                    if sub_name == id_field:
+                        continue
+                    sub_path = f"{current_path}.*.{sub_field.db_field or sub_name}"
+                    _generate_field_statements(
+                        table, sub_path, sub_field, document_class, statements
+                    )
 
 
 def generate_schema_statements_from_module(

@@ -73,13 +73,21 @@ _EMBEDDED_SCHEMES = ("mem://", "memory://", "file://", "surrealkv://", "surrealk
 _EMBEDDED_UNSUPPORTED_SDK_METHODS = {
     "new_session",
     "new_transaction",
+    "begin_transaction",
+    "sessions",
     "attach",
     "detach",
     "begin",
     "commit",
     "cancel",
     "live",
+    "live_of",
+    "kill",
     "subscribe_live",
+    "export",
+    "export_to",
+    "import_",
+    "health",
 }
 _TABLE_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -253,6 +261,14 @@ class ConnectionPoolBase(ABC):
         validate_on_borrow: bool = True,
         health_check_interval: int = 30,
         register_unnamed_default: bool = True,
+        reconnect: Optional[Any] = None,
+        auth: Optional[Any] = None,
+        renew_access: Optional[bool] = None,
+        streaming: Optional[bool] = None,
+        version_check: Optional[bool] = None,
+        ping_interval: Optional[float] = None,
+        ping_timeout: Optional[float] = None,
+        sdk_timeout: Optional[float] = None,
     ) -> None:
         """Initialize a new ConnectionPoolBase.
 
@@ -391,6 +407,14 @@ class SyncConnectionPool(ConnectionPoolBase):
         validate_on_borrow: bool = True,
         health_check_interval: int = 30,
         register_unnamed_default: bool = True,
+        reconnect: Optional[Any] = None,
+        auth: Optional[Any] = None,
+        renew_access: Optional[bool] = None,
+        streaming: Optional[bool] = None,
+        version_check: Optional[bool] = None,
+        ping_interval: Optional[float] = None,
+        ping_timeout: Optional[float] = None,
+        sdk_timeout: Optional[float] = None,
     ) -> None:
         """Initialize a new SyncConnectionPool.
 
@@ -696,6 +720,14 @@ class AsyncConnectionPool(ConnectionPoolBase):
         validate_on_borrow: bool = True,
         health_check_interval: int = 30,
         register_unnamed_default: bool = True,
+        reconnect: Optional[Any] = None,
+        auth: Optional[Any] = None,
+        renew_access: Optional[bool] = None,
+        streaming: Optional[bool] = None,
+        version_check: Optional[bool] = None,
+        ping_interval: Optional[float] = None,
+        ping_timeout: Optional[float] = None,
+        sdk_timeout: Optional[float] = None,
     ) -> None:
         """Initialize a new AsyncConnectionPool.
 
@@ -1732,27 +1764,38 @@ class BaseSurrealEngineConnection(Protocol):
 class _PoolCrudBuilder:
     """Awaitable, pool-backed CRUD builder mirroring the SDK 3.x fluent API.
 
-    SurrealDB 3.x returns a lazy builder from ``update(id)`` so callers can
-    chain a clause (``update(id).merge(data)``). ``ConnectionPoolClient`` can't
-    hand back the raw SDK builder, because that builder is bound to a specific
+    SurrealDB 3.x returns a lazy builder from ``update(id)`` / ``relate(...)``
+    so callers can chain a clause (``update(id).merge(data)``). ``ConnectionPoolClient``
+    can't hand back the raw SDK builder, because that builder is bound to a specific
     pooled connection that must be borrowed and returned around the single
     network round-trip.
 
     This proxy records the operation and its clause as a recipe, and only on
-    ``await`` borrows a connection from the pool, replays ``update(id).<clause>
+    ``await`` borrows a connection from the pool, replays ``<op>(*args).<clause>
     (data)`` against that connection's client, and returns the connection.
     Terminal clause methods (``.merge()``, ``.content()``, ``.replace()``,
-    ``.patch()``) and a bare ``await`` (clause-less ``update``) are supported.
+    ``.patch()``) and a bare ``await`` (clause-less ``update`` / ``relate``) are supported.
     """
 
-    __slots__ = ("_client", "_operation", "_id", "_clause", "_data")
+    __slots__ = ("_client", "_operation", "_args", "_kwargs", "_clause", "_data")
 
-    def __init__(self, client: "ConnectionPoolClient", operation: str, id: str) -> None:
+    def __init__(
+        self,
+        client: "ConnectionPoolClient",
+        operation: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
         self._client = client
         self._operation = operation
-        self._id = id
+        self._args = args
+        self._kwargs = kwargs
         self._clause: Optional[str] = None
         self._data: Any = None
+
+    @property
+    def _id(self) -> Any:
+        return self._args[0] if self._args else None
 
     def _with_clause(self, clause: str, data: Any) -> "_PoolCrudBuilder":
         from .document import serialize_http_safe
@@ -1776,7 +1819,9 @@ class _PoolCrudBuilder:
     async def _execute(self) -> Any:
         connection, should_return = await self._client._get_connection()
         try:
-            builder = getattr(connection.client, self._operation)(self._id)
+            builder = getattr(connection.client, self._operation)(
+                *self._args, **self._kwargs
+            )
             if self._clause is not None:
                 return await getattr(builder, self._clause)(self._data)
             return await builder
@@ -1986,7 +2031,9 @@ class ConnectionPoolClient:
             return await self._execute_with_reauth("query", query, params)
         return await self._execute_with_reauth("query", query)
 
-    async def insert(self, collection: str, data: List[Dict[str, Any]]) -> Any:
+    async def insert(
+        self, collection: str, data: List[Dict[str, Any]], **kwargs: Any
+    ) -> Any:
         """Insert multiple records into the database."""
         with _maybe_span(
             "surreal.query",
@@ -2006,7 +2053,19 @@ class ConnectionPoolClient:
                 if isinstance(data, list)
                 else serialize_http_safe(data)
             )
-            return await self._execute_with_reauth("insert", collection, data)
+            return await self._execute_with_reauth("insert", collection, data, **kwargs)
+
+    def relate(
+        self, from_: Any, edge: str, to: Any, data: Optional[Dict[str, Any]] = None
+    ) -> Any:
+        """Create a graph relation between records (eager or fluent builder)."""
+        if data is None:
+            return _PoolCrudBuilder(self, "relate", from_, edge, to)
+        from .document import serialize_http_safe
+
+        return self._execute_with_reauth(
+            "relate", from_, edge, to, serialize_http_safe(data)
+        )
 
     async def signin(self, credentials: Dict[str, str]) -> Any:
         """Sign in to the database."""
@@ -2300,7 +2359,7 @@ class ConnectionRegistry:
 #: coroutine. These must not be wrapped in a coroutine or fluent chains such as
 #: ``update(id).merge(data)`` break with "'coroutine' object has no attribute ...".
 _ASYNC_BUILDER_METHODS = frozenset(
-    {"query", "create", "update", "upsert", "insert", "delete"}
+    {"query", "select", "create", "update", "upsert", "insert", "delete", "relate"}
 )
 
 
@@ -2326,6 +2385,30 @@ class _AsyncBuilderProxy:
         self._root = root  # (name, args, kwargs)
         self._chain = chain  # tuple of (name, args, kwargs)
 
+    def rows(self, *args, **kwargs):
+        """Return the SDK 3.0.0 ``AsyncRows`` stream for this builder."""
+        client = getattr(self._wrapper._connection, "_actual_client", None)
+        if client is None:
+            raise AttributeError("'NoneType' object has no attribute 'rows'")
+        return self._build(client).rows(*args, **kwargs)
+
+    def statements(self, *args, **kwargs):
+        """Return the SDK 3.0.0 statement stream for this query builder."""
+        client = getattr(self._wrapper._connection, "_actual_client", None)
+        if client is None:
+            raise AttributeError("'NoneType' object has no attribute 'statements'")
+        return self._build(client).statements(*args, **kwargs)
+
+    def stream(self, *args, **kwargs):
+        """Return the SDK 3.0.0 low-level frame stream for this query builder."""
+        client = getattr(self._wrapper._connection, "_actual_client", None)
+        if client is None:
+            raise AttributeError("'NoneType' object has no attribute 'stream'")
+        return self._build(client).stream(*args, **kwargs)
+
+    def __aiter__(self):
+        return self.rows().__aiter__()
+
     def __getattr__(self, name: str):
         if name.startswith("_"):
             raise AttributeError(name)
@@ -2342,7 +2425,10 @@ class _AsyncBuilderProxy:
         name, args, kwargs = self._root
         obj = getattr(client, name)(*args, **kwargs)
         for step_name, step_args, step_kwargs in self._chain:
+            prev = obj
             obj = getattr(obj, step_name)(*step_args, **step_kwargs)
+            if obj is not prev and hasattr(prev, "_launched"):
+                prev._launched = True
         return obj
 
     def __await__(self):
@@ -2440,6 +2526,28 @@ class AsyncSurrealClientWrapper:
 
         return wrapper
 
+    def query_builder(self, sql: str, vars: Optional[Dict[str, Any]] = None) -> "_AsyncBuilderProxy":
+        """Return a lazy ``_AsyncBuilderProxy`` for ``query(sql, vars)``."""
+        args = (sql, vars) if vars is not None else (sql,)
+        return _AsyncBuilderProxy(self, ("query", args, {}), ())
+
+    def query_stream(self, sql: str, vars: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Any:
+        """Return the SDK 3.0.0 ``AsyncRows`` stream for ``query(sql, vars).rows(**kwargs)``."""
+        return self.query_builder(sql, vars).rows(**kwargs)
+
+    def select_stream(self, record: Any, **kwargs: Any) -> Any:
+        """Return the SDK 3.0.0 ``AsyncRows`` stream for ``select(record).rows(**kwargs)``."""
+        return _AsyncBuilderProxy(self, ("select", (record,), {}), ()).rows(**kwargs)
+
+    def timeout(self, seconds: Optional[float]) -> Any:
+        """Return a context manager overriding the per-request timeout on the underlying client."""
+        client = getattr(self._connection, "_actual_client", None)
+        if client is not None and hasattr(client, "timeout"):
+            return client.timeout(seconds)
+        from contextlib import nullcontext
+
+        return nullcontext()
+
 
 def _is_sync_builder(obj: Any) -> bool:
     """True if ``obj`` is a lazy SDK 3.x builder awaiting a terminal call.
@@ -2473,7 +2581,10 @@ class _SyncBuilderProxy:
         name, args, kwargs = self._root
         obj = getattr(client, name)(*args, **kwargs)
         for step_name, step_args, step_kwargs in self._chain:
+            prev = obj
             obj = getattr(obj, step_name)(*step_args, **step_kwargs)
+            if obj is not prev and hasattr(prev, "_launched"):
+                prev._launched = True
         return obj
 
     def __getattr__(self, name: str):
@@ -2486,6 +2597,8 @@ class _SyncBuilderProxy:
 
             result = self._wrapper._invoke(self._root[0], thunk)
             if _is_sync_builder(result):
+                if hasattr(result, "_launched"):
+                    result._launched = True
                 # Intermediate step: keep proxying so the eventual terminal call
                 # is still retried. Rebuilding a lazy builder does no I/O.
                 return _SyncBuilderProxy(
@@ -2494,6 +2607,10 @@ class _SyncBuilderProxy:
             return result
 
         return _step
+
+    def __iter__(self):
+        with self.rows() as stream:
+            yield from stream
 
     def __repr__(self) -> str:
         chain = "".join(f".{n}(...)" for n, _, _ in self._chain)
@@ -2574,8 +2691,13 @@ class SyncSurrealClientWrapper:
         def wrapper(*args, **kwargs):
             def thunk(c):
                 result = getattr(c, item)(*args, **kwargs)
-                # SDK 3.x: query() is lazy and must be executed explicitly.
-                return result.execute() if item == "query" else result
+                # SDK 3.0.0: query(), select(), and delete() return a lazy builder
+                # and must be executed explicitly to return plain results.
+                return (
+                    result.execute()
+                    if item in ("query", "select", "delete") and _is_sync_builder(result)
+                    else result
+                )
 
             result = self._invoke(item, thunk)
 
@@ -2583,10 +2705,34 @@ class SyncSurrealClientWrapper:
             # terminal call (.merge(), .content(), ...). Wrap it so that terminal
             # call — the one that actually hits the network — is retried too.
             if _is_sync_builder(result):
+                if hasattr(result, "_launched"):
+                    result._launched = True
                 return _SyncBuilderProxy(self, (item, args, kwargs), ())
             return result
 
         return wrapper
+
+    def query_builder(self, sql: str, vars: Optional[Dict[str, Any]] = None) -> "_SyncBuilderProxy":
+        """Return a lazy ``_SyncBuilderProxy`` for ``query(sql, vars)`` without auto-executing."""
+        args = (sql, vars) if vars is not None else (sql,)
+        return _SyncBuilderProxy(self, ("query", args, {}), ())
+
+    def query_stream(self, sql: str, vars: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Any:
+        """Return the SDK 3.0.0 ``SyncRows`` stream for ``query(sql, vars).rows(**kwargs)``."""
+        return self.query_builder(sql, vars).rows(**kwargs)
+
+    def select_stream(self, record: Any, **kwargs: Any) -> Any:
+        """Return the SDK 3.0.0 ``SyncRows`` stream for ``select(record).rows(**kwargs)``."""
+        return _SyncBuilderProxy(self, ("select", (record,), {}), ()).rows(**kwargs)
+
+    def timeout(self, seconds: Optional[float]) -> Any:
+        """Return a context manager overriding the per-request timeout on the underlying client."""
+        client = getattr(self._connection, "_actual_client", None)
+        if client is not None and hasattr(client, "timeout"):
+            return client.timeout(seconds)
+        from contextlib import nullcontext
+
+        return nullcontext()
 
 
 class SurrealEngineAsyncConnection:
@@ -2631,6 +2777,14 @@ class SurrealEngineAsyncConnection:
         validate_on_borrow: bool = True,
         health_check_interval: int = 30,
         register_unnamed_default: bool = True,
+        reconnect: Optional[Any] = None,
+        auth: Optional[Any] = None,
+        renew_access: Optional[bool] = None,
+        streaming: Optional[bool] = None,
+        version_check: Optional[bool] = None,
+        ping_interval: Optional[float] = None,
+        ping_timeout: Optional[float] = None,
+        sdk_timeout: Optional[float] = None,
     ) -> None:
         """Initialize a new SurrealEngineAsyncConnection.
 
@@ -2672,6 +2826,14 @@ class SurrealEngineAsyncConnection:
         self.retry_backoff = retry_backoff
         self.validate_on_borrow = validate_on_borrow
         self.health_check_interval = health_check_interval
+        self.reconnect = reconnect
+        self.auth = auth
+        self.renew_access = renew_access
+        self.streaming = streaming
+        self.version_check = version_check
+        self.ping_interval = ping_interval
+        self.ping_timeout = ping_timeout
+        self.sdk_timeout = sdk_timeout
 
         if name:
             ConnectionRegistry.add_async_connection(name, self)
@@ -2734,6 +2896,48 @@ class SurrealEngineAsyncConnection:
         """
         return True
 
+    def _build_sdk_kwargs(self) -> Dict[str, Any]:
+        """Build keyword arguments for ``surrealdb.AsyncSurreal(url, **kwargs)``."""
+        sdk_kwargs: Dict[str, Any] = {}
+        for attr, kw in (
+            ("streaming", "streaming"),
+            ("ping_interval", "ping_interval"),
+            ("ping_timeout", "ping_timeout"),
+            ("sdk_timeout", "timeout"),
+            ("version_check", "version_check"),
+            ("reconnect", "reconnect"),
+            ("auth", "auth"),
+            ("renew_access", "renew_access"),
+        ):
+            val = getattr(self, attr, None)
+            if val is not None:
+                sdk_kwargs[kw] = val
+        return sdk_kwargs
+
+    def timeout(self, seconds: Optional[float]) -> Any:
+        """Context manager overriding the per-request timeout on the underlying SDK 3.0.0 client."""
+        if getattr(self, "client", None) is not None and hasattr(self.client, "timeout"):
+            return self.client.timeout(seconds)
+        if getattr(self, "_actual_client", None) is not None and hasattr(
+            self._actual_client, "timeout"
+        ):
+            return self._actual_client.timeout(seconds)
+        from contextlib import nullcontext
+
+        return nullcontext()
+
+    def query_stream(
+        self, sql: str, vars: Optional[Dict[str, Any]] = None, **kwargs: Any
+    ) -> Any:
+        """Return the SDK 3.0.0 ``AsyncRows`` stream for ``query(sql, vars).rows(**kwargs)``."""
+        if getattr(self, "client", None) is not None and hasattr(
+            self.client, "query_stream"
+        ):
+            return self.client.query_stream(sql, vars, **kwargs)
+        if vars is not None:
+            return self.client.query(sql, vars).rows(**kwargs)
+        return self.client.query(sql).rows(**kwargs)
+
     async def connect(self) -> Any:
         """Connect to the database.
 
@@ -2769,14 +2973,23 @@ class SurrealEngineAsyncConnection:
             self.client = ConnectionPoolClient(self.pool)
         elif not self.use_pool and not getattr(self, "_actual_client", None):
             # Create the client directly
-            self._actual_client = surrealdb.AsyncSurreal(self.url)
+            sdk_kwargs = self._build_sdk_kwargs()
+            self._actual_client = (
+                surrealdb.AsyncSurreal(self.url, **sdk_kwargs)
+                if sdk_kwargs
+                else surrealdb.AsyncSurreal(self.url)
+            )
             self.client = AsyncSurrealClientWrapper(self)
 
             # Sign in / Auth - skip for embedded (auth is not supported)
             if not _is_embedded_url(self.url):
-                if self.token:
+                if self.token and "auth" not in sdk_kwargs:
                     await self._actual_client.authenticate(self.token)
-                elif self.username and self.password:
+                elif (
+                    self.username
+                    and self.password
+                    and "auth" not in sdk_kwargs
+                ):
                     await self._actual_client.signin(
                         {"username": self.username, "password": self.password}
                     )
@@ -2848,6 +3061,9 @@ class SurrealEngineAsyncConnection:
 
         """
         if vars is not None:
+            from .document import serialize_http_safe
+
+            vars = serialize_http_safe(vars)
             return await self.client.query(sql, vars)
         return await self.client.query(sql)
 
@@ -2978,6 +3194,14 @@ class SurrealEngineAsyncConnection:
             "name": None,  # Explicitly unregistered
             "make_default": False,
             "register_unnamed_default": False,
+            "reconnect": self.reconnect,
+            "auth": self.auth,
+            "renew_access": self.renew_access,
+            "streaming": self.streaming,
+            "version_check": self.version_check,
+            "ping_interval": self.ping_interval,
+            "ping_timeout": self.ping_timeout,
+            "sdk_timeout": self.sdk_timeout,
         }
         params.update(kwargs)
         # Using factory function logic directly to avoid circular import if needed
@@ -3006,6 +3230,14 @@ def create_connection(
     auto_connect: bool = False,
     health_check_interval: int = 30,
     register_unnamed_default: bool = True,
+    reconnect: Optional[Any] = None,
+    auth: Optional[Any] = None,
+    renew_access: Optional[bool] = None,
+    streaming: Optional[bool] = None,
+    version_check: Optional[bool] = None,
+    ping_interval: Optional[float] = None,
+    ping_timeout: Optional[float] = None,
+    sdk_timeout: Optional[float] = None,
 ) -> Union["SurrealEngineAsyncConnection", "SurrealEngineSyncConnection"]:
     """Factory function to create a connection of the appropriate type.
 
@@ -3106,6 +3338,7 @@ def create_connection(
             database=database,
             username=username,
             password=password,
+            token=token,
             name=name,
             make_default=make_default,
             use_pool=use_pool,
@@ -3119,6 +3352,14 @@ def create_connection(
             validate_on_borrow=validate_on_borrow,
             health_check_interval=health_check_interval,
             register_unnamed_default=register_unnamed_default,
+            reconnect=reconnect,
+            auth=auth,
+            renew_access=renew_access,
+            streaming=streaming,
+            version_check=version_check,
+            ping_interval=ping_interval,
+            ping_timeout=ping_timeout,
+            sdk_timeout=sdk_timeout,
         )
 
         # Auto-connect if requested
@@ -3141,6 +3382,14 @@ def create_connection(
             name=name,
             make_default=make_default,
             register_unnamed_default=register_unnamed_default,
+            reconnect=reconnect,
+            auth=auth,
+            renew_access=renew_access,
+            streaming=streaming,
+            version_check=version_check,
+            ping_interval=ping_interval,
+            ping_timeout=ping_timeout,
+            sdk_timeout=sdk_timeout,
         )
 
         # Auto-connect if requested
@@ -3178,6 +3427,14 @@ class SurrealEngineSyncConnection:
         name: Optional[str] = None,
         make_default: bool = False,
         register_unnamed_default: bool = True,
+        reconnect: Optional[Any] = None,
+        auth: Optional[Any] = None,
+        renew_access: Optional[bool] = None,
+        streaming: Optional[bool] = None,
+        version_check: Optional[bool] = None,
+        ping_interval: Optional[float] = None,
+        ping_timeout: Optional[float] = None,
+        sdk_timeout: Optional[float] = None,
     ) -> None:
         """Initialize a new SurrealEngineSyncConnection.
 
@@ -3199,6 +3456,14 @@ class SurrealEngineSyncConnection:
         self.token = token
         self.client = None
         self._actual_client = None
+        self.reconnect = reconnect
+        self.auth = auth
+        self.renew_access = renew_access
+        self.streaming = streaming
+        self.version_check = version_check
+        self.ping_interval = ping_interval
+        self.ping_timeout = ping_timeout
+        self.sdk_timeout = sdk_timeout
 
         if name:
             ConnectionRegistry.add_sync_connection(name, self)
@@ -3261,6 +3526,48 @@ class SurrealEngineSyncConnection:
         """
         return False
 
+    def _build_sdk_kwargs(self) -> Dict[str, Any]:
+        """Build keyword arguments for ``surrealdb.Surreal(url, **kwargs)``."""
+        sdk_kwargs: Dict[str, Any] = {}
+        for attr, kw in (
+            ("streaming", "streaming"),
+            ("ping_interval", "ping_interval"),
+            ("ping_timeout", "ping_timeout"),
+            ("sdk_timeout", "timeout"),
+            ("version_check", "version_check"),
+            ("reconnect", "reconnect"),
+            ("auth", "auth"),
+            ("renew_access", "renew_access"),
+        ):
+            val = getattr(self, attr, None)
+            if val is not None:
+                sdk_kwargs[kw] = val
+        return sdk_kwargs
+
+    def timeout(self, seconds: Optional[float]) -> Any:
+        """Context manager overriding the per-request timeout on the underlying SDK 3.0.0 client."""
+        if getattr(self, "client", None) is not None and hasattr(self.client, "timeout"):
+            return self.client.timeout(seconds)
+        if getattr(self, "_actual_client", None) is not None and hasattr(
+            self._actual_client, "timeout"
+        ):
+            return self._actual_client.timeout(seconds)
+        from contextlib import nullcontext
+
+        return nullcontext()
+
+    def query_stream(
+        self, sql: str, vars: Optional[Dict[str, Any]] = None, **kwargs: Any
+    ) -> Any:
+        """Return the SDK 3.0.0 ``SyncRows`` stream for ``query(sql, vars).rows(**kwargs)``."""
+        if getattr(self, "client", None) is not None and hasattr(
+            self.client, "query_stream"
+        ):
+            return self.client.query_stream(sql, vars, **kwargs)
+        if vars is not None:
+            return self.client.query(sql, vars).rows(**kwargs)
+        return self.client.query(sql).rows(**kwargs)
+
     def connect(self) -> Any:
         """Connect to the database.
 
@@ -3271,14 +3578,23 @@ class SurrealEngineSyncConnection:
         """
         if not getattr(self, "_actual_client", None):
             # Create the client directly
-            self._actual_client = surrealdb.Surreal(self.url)
+            sdk_kwargs = self._build_sdk_kwargs()
+            self._actual_client = (
+                surrealdb.Surreal(self.url, **sdk_kwargs)
+                if sdk_kwargs
+                else surrealdb.Surreal(self.url)
+            )
             self.client = SyncSurrealClientWrapper(self)
 
             # Sign in / Auth - skip for embedded (auth is not supported)
             if not _is_embedded_url(self.url):
-                if self.token:
+                if self.token and "auth" not in sdk_kwargs:
                     self._actual_client.authenticate(self.token)
-                elif self.username and self.password:
+                elif (
+                    self.username
+                    and self.password
+                    and "auth" not in sdk_kwargs
+                ):
                     self._actual_client.signin(
                         {"username": self.username, "password": self.password}
                     )
@@ -3336,6 +3652,9 @@ class SurrealEngineSyncConnection:
 
         """
         if vars is not None:
+            from .document import serialize_http_safe
+
+            vars = serialize_http_safe(vars)
             return self.client.query(sql, vars)
         return self.client.query(sql)
 
@@ -3418,6 +3737,14 @@ class SurrealEngineSyncConnection:
             "name": None,  # Explicitly unregistered
             "make_default": False,
             "register_unnamed_default": False,
+            "reconnect": self.reconnect,
+            "auth": self.auth,
+            "renew_access": self.renew_access,
+            "streaming": self.streaming,
+            "version_check": self.version_check,
+            "ping_interval": self.ping_interval,
+            "ping_timeout": self.ping_timeout,
+            "sdk_timeout": self.sdk_timeout,
         }
         params.update(kwargs)
         return create_connection(**params)  # type: ignore

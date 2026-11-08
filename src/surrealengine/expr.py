@@ -5,7 +5,7 @@ that can be used in conditional aggregations and filtering.
 """
 from typing import Any, Union, Optional
 from .record_id_utils import RecordIdUtils
-from .surrealql import escape_identifier, escape_literal
+from .surrealql import escape_identifier, escape_literal, escape_record_id_str
 
 
 class Expr:
@@ -107,17 +107,23 @@ class Expr:
         # Do not escape; SurrealQL variables are prefixed with $
         return Expr(f"${name}")
     
-    def __init__(self, expr: str):
+    def __init__(self, expr: str, params: Optional[dict[str, Any]] = None):
         """Initialize an expression.
         
         Args:
             expr: The expression string
+            params: Optional dict of bound parameter values
         """
         self.expr = expr
+        self.params: dict[str, Any] = dict(params or {})
     
     def __str__(self) -> str:
         """Return the string representation of the expression."""
         return self.expr
+
+    def to_sql(self) -> tuple[str, dict[str, Any]]:
+        """Return ``(sql_string, params)`` for compatibility with query expression builders."""
+        return (self.expr, dict(self.params))
     
     def __and__(self, other: 'Expr') -> 'Expr':
         """Combine expressions with AND operator.
@@ -364,18 +370,26 @@ class Expr:
         return Expr(f"string::matches({field}, {escape_literal(pattern)})")
     
     @staticmethod
-    def raw(expression: str) -> 'Expr':
-        """Create a raw expression.
+    def raw(
+        expression: str,
+        params: Optional[dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> 'Expr':
+        """Create a raw expression with optional bound parameters.
         
         Use this for complex expressions that aren't covered by the helper methods.
         
         Args:
             expression: The raw expression string
+            params: Optional dict of bound parameter values
+            **kwargs: Extra parameter values
             
         Returns:
-            An expression wrapping the raw string
+            An expression wrapping the raw string and parameters
         """
-        return Expr(expression)
+        merged = dict(params or {})
+        merged.update(kwargs)
+        return Expr(expression, merged)
     
     # RecordID-specific methods
     @staticmethod
@@ -398,10 +412,11 @@ class Expr:
             >>> Expr.record_eq("user_id", "123", "user")  # Short format
         """
         normalized_id = RecordIdUtils.normalize_record_id(record_id, table_name)
+        safe_field = escape_identifier(str(field))
         if normalized_id is None:
             # Fall back to regular string handling if normalization fails
-            return Expr(f"{field} = {escape_literal(str(record_id))}")
-        return Expr(f"{field} = {normalized_id}")
+            return Expr(f"{safe_field} = {escape_literal(str(record_id))}")
+        return Expr(f"{safe_field} = {escape_record_id_str(normalized_id)}")
     
     @staticmethod
     def record_in(field: str, record_ids: list, table_name: Optional[str] = None) -> 'Expr':
@@ -421,10 +436,11 @@ class Expr:
             >>> Expr.record_in("user_id", ["user:123", "user%3A456", "789"], "user")
         """
         normalized_ids = RecordIdUtils.batch_normalize(record_ids, table_name)
+        safe_field = escape_identifier(str(field))
         if not normalized_ids:
             # If no IDs could be normalized, fall back to original list
-            return Expr(f"{field} IN {escape_literal([str(rid) for rid in record_ids])}")
-        return Expr(f"{field} IN [{', '.join(normalized_ids)}]")
+            return Expr(f"{safe_field} IN {escape_literal([str(rid) for rid in record_ids])}")
+        return Expr(f"{safe_field} IN [{', '.join(escape_record_id_str(rid) for rid in normalized_ids)}]")
     
     @staticmethod
     def record_ne(field: str, record_id: Any, table_name: Optional[str] = None) -> 'Expr':
@@ -439,9 +455,10 @@ class Expr:
             An expression for field != record_id
         """
         normalized_id = RecordIdUtils.normalize_record_id(record_id, table_name)
+        safe_field = escape_identifier(str(field))
         if normalized_id is None:
-            return Expr(f"{field} != {escape_literal(str(record_id))}")
-        return Expr(f"{field} != {normalized_id}")
+            return Expr(f"{safe_field} != {escape_literal(str(record_id))}")
+        return Expr(f"{safe_field} != {escape_record_id_str(normalized_id)}")
     
     @staticmethod
     def id_eq(record_id: Any, table_name: Optional[str] = None) -> 'Expr':
@@ -475,3 +492,47 @@ class Expr:
             An expression for id IN [record_ids]
         """
         return Expr.record_in("id", record_ids, table_name)
+
+    @staticmethod
+    def in_eq(record_id: Any, table_name: Optional[str] = None) -> 'Expr':
+        """Create an equality expression for a relation's ``in`` endpoint."""
+        if hasattr(record_id, "id") and not isinstance(record_id, (str, bytes)):
+            record_id = getattr(record_id, "id")
+        return Expr.record_eq("in", record_id, table_name)
+
+    @staticmethod
+    def out_eq(record_id: Any, table_name: Optional[str] = None) -> 'Expr':
+        """Create an equality expression for a relation's ``out`` endpoint."""
+        if hasattr(record_id, "id") and not isinstance(record_id, (str, bytes)):
+            record_id = getattr(record_id, "id")
+        return Expr.record_eq("out", record_id, table_name)
+
+    @staticmethod
+    def in_in(record_ids: list, table_name: Optional[str] = None) -> 'Expr':
+        """Create an ``IN`` expression for a relation's ``in`` endpoint."""
+        resolved = [
+            getattr(r, "id") if hasattr(r, "id") and not isinstance(r, (str, bytes)) else r
+            for r in record_ids
+        ]
+        return Expr.record_in("in", resolved, table_name)
+
+    @staticmethod
+    def out_in(record_ids: list, table_name: Optional[str] = None) -> 'Expr':
+        """Create an ``IN`` expression for a relation's ``out`` endpoint."""
+        resolved = [
+            getattr(r, "id") if hasattr(r, "id") and not isinstance(r, (str, bytes)) else r
+            for r in record_ids
+        ]
+        return Expr.record_in("out", resolved, table_name)
+
+    @staticmethod
+    def edge_between(
+        in_id: Any,
+        out_id: Any,
+        in_table: Optional[str] = None,
+        out_table: Optional[str] = None,
+    ) -> 'Expr':
+        """Create a compound ``in = ... AND out = ...`` expression for an edge."""
+        left = Expr.in_eq(in_id, in_table)
+        right = Expr.out_eq(out_id, out_table)
+        return Expr(f"{left} AND {right}")

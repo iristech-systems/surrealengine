@@ -8,7 +8,12 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Awaitable, Callable, Dict, Optional, Type
 
-from .surrealql import escape_literal
+from .surrealql import (
+    escape_identifier,
+    escape_literal,
+    escape_record_id,
+    escape_record_id_str,
+)
 
 
 class SyncMode(str, Enum):
@@ -268,23 +273,23 @@ class SyncManager:
         except ImportError:
             AlreadyExistsError = None
         ddl_statements = [
-            f"DEFINE TABLE {self.config.checkpoint_table} SCHEMAFULL;",
-            f"DEFINE FIELD table ON TABLE {self.config.checkpoint_table} TYPE string;",
-            f"DEFINE FIELD cursor_type ON TABLE {self.config.checkpoint_table} TYPE string;",
-            f"DEFINE FIELD cursor_value ON TABLE {self.config.checkpoint_table} TYPE string;",
-            f"DEFINE FIELD updated_at ON TABLE {self.config.checkpoint_table} TYPE datetime;",
-            f"DEFINE TABLE {self.config.stats_table} SCHEMAFULL;",
-            f"DEFINE FIELD table ON TABLE {self.config.stats_table} TYPE string;",
-            f"DEFINE FIELD lag_ms ON TABLE {self.config.stats_table} TYPE int;",
-            f"DEFINE FIELD last_error ON TABLE {self.config.stats_table} TYPE option<string>;",
-            f"DEFINE FIELD updated_at ON TABLE {self.config.stats_table} TYPE datetime;",
-            f"DEFINE TABLE {self.config.outbox_table} SCHEMAFULL;",
-            f"DEFINE FIELD model ON TABLE {self.config.outbox_table} TYPE string;",
-            f"DEFINE FIELD action ON TABLE {self.config.outbox_table} TYPE string;",
-            f"DEFINE FIELD record_id ON TABLE {self.config.outbox_table} TYPE string;",
-            f"DEFINE FIELD data ON TABLE {self.config.outbox_table} TYPE string;",
-            f"DEFINE FIELD created_at ON TABLE {self.config.outbox_table} TYPE datetime;",
-            f"DEFINE FIELD synced_at ON TABLE {self.config.outbox_table} TYPE option<datetime>;",
+            f"DEFINE TABLE {escape_identifier(str(self.config.checkpoint_table))} SCHEMAFULL;",
+            f"DEFINE FIELD table ON TABLE {escape_identifier(str(self.config.checkpoint_table))} TYPE string;",
+            f"DEFINE FIELD cursor_type ON TABLE {escape_identifier(str(self.config.checkpoint_table))} TYPE string;",
+            f"DEFINE FIELD cursor_value ON TABLE {escape_identifier(str(self.config.checkpoint_table))} TYPE string;",
+            f"DEFINE FIELD updated_at ON TABLE {escape_identifier(str(self.config.checkpoint_table))} TYPE datetime;",
+            f"DEFINE TABLE {escape_identifier(str(self.config.stats_table))} SCHEMAFULL;",
+            f"DEFINE FIELD table ON TABLE {escape_identifier(str(self.config.stats_table))} TYPE string;",
+            f"DEFINE FIELD lag_ms ON TABLE {escape_identifier(str(self.config.stats_table))} TYPE int;",
+            f"DEFINE FIELD last_error ON TABLE {escape_identifier(str(self.config.stats_table))} TYPE option<string>;",
+            f"DEFINE FIELD updated_at ON TABLE {escape_identifier(str(self.config.stats_table))} TYPE datetime;",
+            f"DEFINE TABLE {escape_identifier(str(self.config.outbox_table))} SCHEMAFULL;",
+            f"DEFINE FIELD model ON TABLE {escape_identifier(str(self.config.outbox_table))} TYPE string;",
+            f"DEFINE FIELD action ON TABLE {escape_identifier(str(self.config.outbox_table))} TYPE string;",
+            f"DEFINE FIELD record_id ON TABLE {escape_identifier(str(self.config.outbox_table))} TYPE string;",
+            f"DEFINE FIELD data ON TABLE {escape_identifier(str(self.config.outbox_table))} TYPE string;",
+            f"DEFINE FIELD created_at ON TABLE {escape_identifier(str(self.config.outbox_table))} TYPE datetime;",
+            f"DEFINE FIELD synced_at ON TABLE {escape_identifier(str(self.config.outbox_table))} TYPE option<datetime>;",
         ]
         for stmt in ddl_statements:
             try:
@@ -312,11 +317,11 @@ class SyncManager:
         if self.local is None:
             return
         q1 = (
-            f"UPSERT {self.config.checkpoint_table}:{table} "
+            f"UPSERT {escape_record_id(str(self.config.checkpoint_table), table)} "
             "SET table = $table, cursor_type = $cursor_type, cursor_value = $cursor_value, updated_at = time::now();"
         )
         q2 = (
-            f"UPSERT {self.config.stats_table}:{table} "
+            f"UPSERT {escape_record_id(str(self.config.stats_table), table)} "
             "SET table = $table, lag_ms = $lag_ms, last_error = $last_error, updated_at = time::now();"
         )
         await self.local.client.query(
@@ -340,8 +345,8 @@ class SyncManager:
         # Verify persistence and retry with inline literals when needed.
         persisted = await self.load_checkpoint(table)
         if persisted is None:
-            checkpoint_rid = f"{self.config.checkpoint_table}:{table}"
-            stats_rid = f"{self.config.stats_table}:{table}"
+            checkpoint_rid = escape_record_id(str(self.config.checkpoint_table), table)
+            stats_rid = escape_record_id(str(self.config.stats_table), table)
             q1_inline = (
                 f"UPSERT {checkpoint_rid} "
                 f"SET table = {escape_literal(table)}, "
@@ -364,11 +369,12 @@ class SyncManager:
         if self.local is None:
             return None
         rid = f"{self.config.checkpoint_table}:{table}"
+        escaped_rid = escape_record_id_str(str(rid))
         query_candidates = [
-            f"SELECT * FROM ONLY {rid};",
-            f"SELECT * FROM {rid};",
+            f"SELECT * FROM ONLY {escaped_rid};",
+            f"SELECT * FROM {escaped_rid};",
             (
-                f"SELECT * FROM {self.config.checkpoint_table} "
+                f"SELECT * FROM {escape_identifier(str(self.config.checkpoint_table))} "
                 f"WHERE id = {escape_literal(rid)} LIMIT 1;"
             ),
         ]
@@ -412,10 +418,10 @@ class SyncManager:
                 if not rid:
                     continue
                 if action == "DELETE":
-                    await self.local.client.query(f"DELETE {rid};")
+                    await self.local.client.query(f"DELETE {escape_record_id_str(str(rid))};")
                 else:
                     await self.local.client.query(
-                        f"UPSERT {rid} CONTENT $doc;", {"doc": record}
+                        f"UPSERT {escape_record_id_str(str(rid))} CONTENT $doc;", {"doc": record}
                     )
                 applied += 1
                 if cursor is not None:
@@ -465,8 +471,9 @@ class SyncManager:
 
         data_str = _json.dumps(data) if data else ""
         sql = self._sql_literal
+        outbox_table = escape_identifier(str(self.config.outbox_table))
         q = (
-            f"CREATE {self.config.outbox_table} "
+            f"CREATE {outbox_table} "
             f"SET model = {sql(model)}, "
             f"action = {sql(action)}, "
             f"record_id = {sql(record_id)}, "
@@ -479,7 +486,10 @@ class SyncManager:
             ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
             safe_rid = record_id.replace(".", "_").replace(":", "_")
             safe_model = model.replace(".", "_").replace(":", "_")
-            rid = f"{self.config.outbox_table}:{safe_model}_{safe_rid}_{action}_{int(ts * 1000)}"
+            rid = escape_record_id(
+                str(self.config.outbox_table),
+                f"{safe_model}_{safe_rid}_{action}_{int(ts * 1000)}",
+            )
             self.local.client.query(
                 f"UPSERT {rid} "
                 f"SET model = {sql(model)}, "
@@ -506,8 +516,9 @@ class SyncManager:
 
         sql = self._sql_literal
         data_str = _json.dumps(data) if data else ""
+        outbox_table = escape_identifier(str(self.config.outbox_table))
         q = (
-            f"CREATE {self.config.outbox_table} "
+            f"CREATE {outbox_table} "
             f"SET model = {sql(model)}, "
             f"action = {sql(action)}, "
             f"record_id = {sql(record_id)}, "
@@ -520,7 +531,10 @@ class SyncManager:
             ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
             safe_rid = record_id.replace(".", "_").replace(":", "_")
             safe_model = model.replace(".", "_").replace(":", "_")
-            rid = f"{self.config.outbox_table}:{safe_model}_{safe_rid}_{action}_{int(ts * 1000)}"
+            rid = escape_record_id(
+                str(self.config.outbox_table),
+                f"{safe_model}_{safe_rid}_{action}_{int(ts * 1000)}",
+            )
             await self._query_local(
                 f"UPSERT {rid} "
                 f"SET model = {sql(model)}, "
@@ -548,7 +562,7 @@ class SyncManager:
             clauses = [f"model = {escape_literal(m)}" for m in models]
             where += " AND (" + " OR ".join(clauses) + ")"
         q = (
-            f"SELECT * FROM {self.config.outbox_table} "
+            f"SELECT * FROM {escape_identifier(str(self.config.outbox_table))} "
             f"WHERE {where} ORDER BY created_at ASC LIMIT {int(batch_size)};"
         )
         raw = await self._query_local(q)
@@ -571,8 +585,9 @@ class SyncManager:
                 continue
 
             try:
+                escaped_rid = escape_record_id_str(str(rid))
                 if action == "DELETE":
-                    await self._query_remote(f"DELETE {rid};")
+                    await self._query_remote(f"DELETE {escaped_rid};")
                 elif action in ("CREATE", "UPDATE"):
                     doc_data = row.get("data")
                     # data is stored as a JSON string in the outbox
@@ -588,16 +603,18 @@ class SyncManager:
                     if isinstance(parsed, dict):
                         content = {k: v for k, v in parsed.items() if k != "id"}
                         await self._query_remote(
-                            f"UPSERT {rid} CONTENT $doc;", {"doc": content}
+                            f"UPSERT {escaped_rid} CONTENT $doc;", {"doc": content}
                         )
                     else:
                         # data-less entry — just touch the record
-                        await self._query_remote(f"UPSERT {rid} SET _synced_at = time::now();")
+                        await self._query_remote(
+                            f"UPSERT {escaped_rid} SET _synced_at = time::now();"
+                        )
                 else:
                     continue
 
                 # Mark entry as synced
-                mark_q = f"UPDATE {entry_id} SET synced_at = time::now();"
+                mark_q = f"UPDATE {escape_record_id_str(str(entry_id))} SET synced_at = time::now();"
                 await self._query_local(mark_q)
                 applied += 1
             except Exception:

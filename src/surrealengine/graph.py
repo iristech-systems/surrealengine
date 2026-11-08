@@ -1,5 +1,7 @@
 from typing import Any, List, Optional, Type
 
+from .surrealql import escape_identifier, escape_literal
+
 
 class GraphQuery:
     """Helper for complex graph queries.
@@ -77,21 +79,8 @@ class GraphQuery:
         self.end_filters = filters
         return self
 
-    async def execute(self) -> List[Any]:
-        """Execute the graph query.
-
-        This method builds and executes the graph query based on the components
-        defined using the fluent interface methods. It validates that the required
-        components are present, builds the query string, executes it, and processes
-        the results.
-
-        Returns:
-            List of results, either document instances or raw results
-
-        Raises:
-            ValueError: If required components are missing
-        """
-        # Build query based on components
+    def _build_query(self) -> tuple[str, bool]:
+        """Build the graph query string and return ``(query, is_end_query)``."""
         if not hasattr(self, 'start_class'):
             raise ValueError("Must specify a starting document class with start_from()")
 
@@ -99,12 +88,12 @@ class GraphQuery:
             raise ValueError("Must specify a traversal path with traverse()")
 
         # Start with the FROM clause
-        collection = self.start_class._get_collection_name()
+        collection = escape_identifier(str(self.start_class._get_collection_name()))
         query = "SELECT "
 
         # Define what to select
         if hasattr(self, 'end_class') and self.end_class:
-            end_collection = self.end_class._get_collection_name()
+            end_collection = escape_identifier(str(self.end_class._get_collection_name()))
             query += f"* FROM {end_collection}"
             is_end_query = True
         else:
@@ -120,8 +109,9 @@ class GraphQuery:
                 # Add start filters
                 start_conditions = []
                 for field, value in self.start_filters.items():
-                    from .surrealql import escape_literal
-                    start_conditions.append(f"{field} = {escape_literal(value)}")
+                    start_conditions.append(
+                        f"{escape_identifier(str(field))} = {escape_literal(value)}"
+                    )
 
                 if start_conditions:
                     path_query += f"({collection} WHERE {' AND '.join(start_conditions)})"
@@ -131,18 +121,38 @@ class GraphQuery:
                 where_clauses.append(path_query)
             else:
                 for field, value in self.start_filters.items():
-                    from .surrealql import escape_literal
-                    where_clauses.append(f"{field} = {escape_literal(value)}")
+                    where_clauses.append(
+                        f"{escape_identifier(str(field))} = {escape_literal(value)}"
+                    )
 
         # Add end filters
         if hasattr(self, 'end_filters') and self.end_filters:
             for field, value in self.end_filters.items():
-                from .surrealql import escape_literal
-                where_clauses.append(f"{field} = {escape_literal(value)}")
+                where_clauses.append(
+                    f"{escape_identifier(str(field))} = {escape_literal(value)}"
+                )
 
         # Complete the query
         if where_clauses:
             query += " WHERE " + " AND ".join(where_clauses)
+
+        return query, is_end_query
+
+    async def execute(self) -> List[Any]:
+        """Execute the graph query asynchronously.
+
+        This method builds and executes the graph query based on the components
+        defined using the fluent interface methods. It validates that the required
+        components are present, builds the query string, executes it, and processes
+        the results.
+
+        Returns:
+            List of results, either document instances or raw results
+
+        Raises:
+            ValueError: If required components are missing
+        """
+        query, is_end_query = self._build_query()
 
         # Execute the query
         result = await self.connection.client.query(query)
@@ -156,4 +166,17 @@ class GraphQuery:
             return [self.end_class.from_db(doc) for doc in result[0]]
         else:
             # Return raw results
+            return result[0]
+
+    def execute_sync(self) -> List[Any]:
+        """Execute the graph query synchronously."""
+        query, is_end_query = self._build_query()
+        result = self.connection.client.query(query)
+
+        if not result or not result[0]:
+            return []
+
+        if is_end_query and hasattr(self, 'end_class'):
+            return [self.end_class.from_db(doc) for doc in result[0]]
+        else:
             return result[0]

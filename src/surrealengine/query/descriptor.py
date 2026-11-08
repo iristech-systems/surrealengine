@@ -1,4 +1,4 @@
-from typing import Any, List, Optional, Type, Union, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Type, Union, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..reactive import ReactiveQuerySet
@@ -514,11 +514,11 @@ class QuerySetDescriptor:
         queryset = QuerySet(self.owner, connection)
         return queryset.traverse(path, max_depth, unique)
 
-    def out(self, target: Union[str, Type, None] = None) -> QuerySet:
+    def out(self, *targets: Union[str, Type, None]) -> QuerySet:
         """Traverse outgoing edges or nodes using the default connection.
 
         Args:
-            target: The relation or document class to traverse to, or a string table name.
+            *targets: The relation or document classes/names to traverse to.
 
         Returns:
             A QuerySet with the traversal appended.
@@ -527,13 +527,13 @@ class QuerySetDescriptor:
         if self.owner is None:
             raise RuntimeError("QuerySetDescriptor owner not set")
         queryset = QuerySet(self.owner, connection)
-        return queryset.out(target)
+        return queryset.out(*targets)
 
-    def out_sync(self, target: Union[str, Type, None] = None) -> QuerySet:
+    def out_sync(self, *targets: Union[str, Type, None]) -> QuerySet:
         """Traverse outgoing edges or nodes using the default sync connection.
 
         Args:
-            target: The relation or document class to traverse to, or a string table name.
+            *targets: The relation or document classes/names to traverse to.
 
         Returns:
             A QuerySet with the traversal appended.
@@ -542,13 +542,13 @@ class QuerySetDescriptor:
         if self.owner is None:
             raise RuntimeError("QuerySetDescriptor owner not set")
         queryset = QuerySet(self.owner, connection)
-        return queryset.out(target)
+        return queryset.out(*targets)
 
-    def in_(self, target: Union[str, Type, None] = None) -> QuerySet:
+    def in_(self, *targets: Union[str, Type, None]) -> QuerySet:
         """Traverse incoming edges or nodes using the default connection.
 
         Args:
-            target: The relation or document class to traverse from, or a string table name.
+            *targets: The relation or document classes/names to traverse from.
 
         Returns:
             A QuerySet with the traversal appended.
@@ -557,13 +557,13 @@ class QuerySetDescriptor:
         if self.owner is None:
             raise RuntimeError("QuerySetDescriptor owner not set")
         queryset = QuerySet(self.owner, connection)
-        return queryset.in_(target)
+        return queryset.in_(*targets)
 
-    def in_sync(self, target: Union[str, Type, None] = None) -> QuerySet:
+    def in_sync(self, *targets: Union[str, Type, None]) -> QuerySet:
         """Traverse incoming edges or nodes using the default sync connection.
 
         Args:
-            target: The relation or document class to traverse from, or a string table name.
+            *targets: The relation or document classes/names to traverse from.
 
         Returns:
             A QuerySet with the traversal appended.
@@ -572,13 +572,13 @@ class QuerySetDescriptor:
         if self.owner is None:
             raise RuntimeError("QuerySetDescriptor owner not set")
         queryset = QuerySet(self.owner, connection)
-        return queryset.in_(target)
+        return queryset.in_(*targets)
 
-    def both(self, target: Union[str, Type, None] = None) -> QuerySet:
+    def both(self, *targets: Union[str, Type, None]) -> QuerySet:
         """Traverse both incoming and outgoing edges or nodes using the default connection.
 
         Args:
-            target: The relation or document class to traverse, or a string table name.
+            *targets: The relation or document classes/names to traverse.
 
         Returns:
             A QuerySet with the traversal appended.
@@ -587,13 +587,13 @@ class QuerySetDescriptor:
         if self.owner is None:
             raise RuntimeError("QuerySetDescriptor owner not set")
         queryset = QuerySet(self.owner, connection)
-        return queryset.both(target)
+        return queryset.both(*targets)
 
-    def both_sync(self, target: Union[str, Type, None] = None) -> QuerySet:
+    def both_sync(self, *targets: Union[str, Type, None]) -> QuerySet:
         """Traverse both incoming and outgoing edges or nodes using the default sync connection.
 
         Args:
-            target: The relation or document class to traverse, or a string table name.
+            *targets: The relation or document classes/names to traverse.
 
         Returns:
             A QuerySet with the traversal appended.
@@ -602,7 +602,7 @@ class QuerySetDescriptor:
         if self.owner is None:
             raise RuntimeError("QuerySetDescriptor owner not set")
         queryset = QuerySet(self.owner, connection)
-        return queryset.both(target)
+        return queryset.both(*targets)
 
     def shortest_path(
         self, src: Union[str, Any], dst: Union[str, Any], edge: str
@@ -799,23 +799,27 @@ class QuerySetDescriptor:
         vector: Any,
         k: int = 10,
         metric: Optional[str] = None,
+        *,
+        ef: Optional[int] = None,
+        bind_param: Optional[str] = None,
+        distance_alias: Optional[str] = None,
+        order_by_distance: bool = False,
     ) -> QuerySet:
-        """Perform semantic vector search using SurrealQL KNN operator syntax.
-
-        Args:
-            field: Vector field name (or Field instance)
-            vector: Query embedding/vector
-            k: Number of nearest neighbors
-            metric: Optional explicit distance metric
-
-        Returns:
-            A QuerySet with semantic KNN condition.
-        """
+        """Perform semantic vector search using SurrealQL KNN operator syntax."""
         connection = self.connection or get_active_connection(async_mode=None)
         if self.owner is None:
             raise RuntimeError("QuerySetDescriptor owner not set")
         queryset = QuerySet(self.owner, connection)
-        return queryset.semantic_search(field=field, vector=vector, k=k, metric=metric)
+        return queryset.semantic_search(
+            field=field,
+            vector=vector,
+            k=k,
+            metric=metric,
+            ef=ef,
+            bind_param=bind_param,
+            distance_alias=distance_alias,
+            order_by_distance=order_by_distance,
+        )
 
     def semantic_search_sync(
         self,
@@ -823,13 +827,27 @@ class QuerySetDescriptor:
         vector: Any,
         k: int = 10,
         metric: Optional[str] = None,
+        *,
+        ef: Optional[int] = None,
+        bind_param: Optional[str] = None,
+        distance_alias: Optional[str] = None,
+        order_by_distance: bool = False,
     ) -> QuerySet:
         """Perform semantic vector search using SurrealQL KNN operator syntax (sync connection)."""
         connection = self.connection or get_active_connection(async_mode=False)
         if self.owner is None:
             raise RuntimeError("QuerySetDescriptor owner not set")
         queryset = QuerySet(self.owner, connection)
-        return queryset.semantic_search(field=field, vector=vector, k=k, metric=metric)
+        return queryset.semantic_search(
+            field=field,
+            vector=vector,
+            k=k,
+            metric=metric,
+            ef=ef,
+            bind_param=bind_param,
+            distance_alias=distance_alias,
+            order_by_distance=order_by_distance,
+        )
 
     def order_by_knn(
         self,
@@ -1085,39 +1103,31 @@ class QuerySetDescriptor:
         queryset = QuerySet(self.owner, connection)
         return queryset.start(value)
 
-    def order_by(self, field: str, direction: str = "ASC") -> QuerySet:
-        """Set the field and direction to order results by.
-
-        Args:
-            field: Field name to order by
-            direction: Direction to order by ('ASC' or 'DESC')
-
-        Returns:
-            A QuerySet with the order by applied
-        """
-        # Get the connection (implicit context or default async)
+    def order_by(
+        self,
+        field: Union[str, tuple],
+        *more: Union[str, tuple],
+        direction: str = "ASC",
+    ) -> QuerySet:
+        """Set one or more fields and directions to order results by."""
         connection = self.connection or get_active_connection(async_mode=None)
         if self.owner is None:
             raise RuntimeError("QuerySetDescriptor owner not set")
         queryset = QuerySet(self.owner, connection)
-        return queryset.order_by(field, direction)
+        return queryset.order_by(field, *more, direction=direction)
 
-    def order_by_sync(self, field: str, direction: str = "ASC") -> QuerySet:
-        """Set the field and direction to order results by using the default sync connection.
-
-        Args:
-            field: Field name to order by
-            direction: Direction to order by ('ASC' or 'DESC')
-
-        Returns:
-            A QuerySet with the order by applied
-        """
-        # Get the connection (implicit context or default sync)
+    def order_by_sync(
+        self,
+        field: Union[str, tuple],
+        *more: Union[str, tuple],
+        direction: str = "ASC",
+    ) -> QuerySet:
+        """Set one or more fields and directions to order results by using the default sync connection."""
         connection = self.connection or get_active_connection(async_mode=False)
         if self.owner is None:
             raise RuntimeError("QuerySetDescriptor owner not set")
         queryset = QuerySet(self.owner, connection)
-        return queryset.order_by(field, direction)
+        return queryset.order_by(field, *more, direction=direction)
 
     def group_by(self, *fields: str) -> QuerySet:
         """Group the results by the specified fields.
@@ -1888,3 +1898,519 @@ class QuerySetDescriptor:
             raise RuntimeError("QuerySetDescriptor owner not set")
         queryset = QuerySet(self.owner, connection)
         return queryset.suggest_indexes()
+
+    def where_in(self, source: Any, *more_sources: Any) -> QuerySet:
+        """Filter relation edges by ``in`` endpoint(s)."""
+        connection = self.connection or get_active_connection(async_mode=None)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.where_in(source, *more_sources)
+
+    def where_in_sync(self, source: Any, *more_sources: Any) -> QuerySet:
+        """Filter relation edges by ``in`` endpoint(s) (sync connection)."""
+        connection = self.connection or get_active_connection(async_mode=False)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.where_in(source, *more_sources)
+
+    def where_out(self, target: Any, *more_targets: Any) -> QuerySet:
+        """Filter relation edges by ``out`` endpoint(s)."""
+        connection = self.connection or get_active_connection(async_mode=None)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.where_out(target, *more_targets)
+
+    def where_out_sync(self, target: Any, *more_targets: Any) -> QuerySet:
+        """Filter relation edges by ``out`` endpoint(s) (sync connection)."""
+        connection = self.connection or get_active_connection(async_mode=False)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.where_out(target, *more_targets)
+
+    def where_edge(
+        self,
+        source: Any = None,
+        target: Any = None,
+        **attrs: Any,
+    ) -> QuerySet:
+        """Filter relation edges by ``in``/``out`` endpoints and edge attributes."""
+        connection = self.connection or get_active_connection(async_mode=None)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.where_edge(source=source, target=target, **attrs)
+
+    def where_edge_sync(
+        self,
+        source: Any = None,
+        target: Any = None,
+        **attrs: Any,
+    ) -> QuerySet:
+        """Filter relation edges by ``in``/``out`` endpoints and edge attributes (sync connection)."""
+        connection = self.connection or get_active_connection(async_mode=False)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.where_edge(source=source, target=target, **attrs)
+
+    def between(
+        self,
+        source: Any = None,
+        target: Any = None,
+        **attrs: Any,
+    ) -> QuerySet:
+        """Alias for :meth:`where_edge`."""
+        return self.where_edge(source=source, target=target, **attrs)
+
+    def between_sync(
+        self,
+        source: Any = None,
+        target: Any = None,
+        **attrs: Any,
+    ) -> QuerySet:
+        """Alias for :meth:`where_edge_sync`."""
+        return self.where_edge_sync(source=source, target=target, **attrs)
+
+    def exists(self) -> Union[bool, Any]:
+        """Return True if at least one document exists in the collection (polyglot)."""
+        connection = self.connection or get_active_connection(async_mode=None)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        if not connection.is_async():
+            return queryset.exists_sync()
+        return queryset.exists()
+
+    def exists_sync(self) -> bool:
+        """Return True if at least one document exists in the collection synchronously."""
+        connection = self.connection or get_active_connection(async_mode=False)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.exists_sync()
+
+    def edge_exists(
+        self,
+        source: Any = None,
+        target: Any = None,
+        **attrs: Any,
+    ) -> Union[bool, Any]:
+        """Return True if an edge exists between ``source`` and ``target`` (polyglot)."""
+        connection = self.connection or get_active_connection(async_mode=None)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        if not connection.is_async():
+            return queryset.edge_exists_sync(source=source, target=target, **attrs)
+        return queryset.edge_exists(source=source, target=target, **attrs)
+
+    def edge_exists_sync(
+        self,
+        source: Any = None,
+        target: Any = None,
+        **attrs: Any,
+    ) -> bool:
+        """Return True if an edge exists between ``source`` and ``target`` synchronously."""
+        connection = self.connection or get_active_connection(async_mode=False)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.edge_exists_sync(source=source, target=target, **attrs)
+
+    def get_edge(
+        self,
+        source: Any = None,
+        target: Any = None,
+        **attrs: Any,
+    ) -> Union[Optional[Any], Any]:
+        """Return the first edge between ``source`` and ``target``, or None (polyglot)."""
+        connection = self.connection or get_active_connection(async_mode=None)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        if not connection.is_async():
+            return queryset.get_edge_sync(source=source, target=target, **attrs)
+        return queryset.get_edge(source=source, target=target, **attrs)
+
+    def get_edge_sync(
+        self,
+        source: Any = None,
+        target: Any = None,
+        **attrs: Any,
+    ) -> Optional[Any]:
+        """Return the first edge between ``source`` and ``target``, or None synchronously."""
+        connection = self.connection or get_active_connection(async_mode=False)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.get_edge_sync(source=source, target=target, **attrs)
+
+    def partial_update(
+        self,
+        record_id: Any,
+        data: Optional[dict] = None,
+        *,
+        mode: str = "set",
+        returning: Optional[str] = "after",
+        hydrate: bool = True,
+        **fields: Any,
+    ) -> Union[Any, Any]:
+        """Perform a targeted partial update on a single record (polyglot)."""
+        connection = self.connection or get_active_connection(async_mode=None)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        if not connection.is_async():
+            return queryset.partial_update_sync(
+                record_id,
+                data,
+                mode=mode,
+                returning=returning,
+                hydrate=hydrate,
+                **fields,
+            )
+        return queryset.partial_update(
+            record_id,
+            data,
+            mode=mode,
+            returning=returning,
+            hydrate=hydrate,
+            **fields,
+        )
+
+    def partial_update_sync(
+        self,
+        record_id: Any,
+        data: Optional[dict] = None,
+        *,
+        mode: str = "set",
+        returning: Optional[str] = "after",
+        hydrate: bool = True,
+        **fields: Any,
+    ) -> Any:
+        """Perform a targeted partial update on a single record synchronously."""
+        connection = self.connection or get_active_connection(async_mode=False)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.partial_update_sync(
+            record_id,
+            data,
+            mode=mode,
+            returning=returning,
+            hydrate=hydrate,
+            **fields,
+        )
+
+    def bind(
+        self,
+        params: Optional[dict] = None,
+        **kw_params: Any,
+    ) -> QuerySet:
+        """Bind named parameters (`$name`) to a new QuerySet."""
+        connection = self.connection or get_active_connection(async_mode=None)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.bind(params, **kw_params)
+
+    def bind_sync(
+        self,
+        params: Optional[dict] = None,
+        **kw_params: Any,
+    ) -> QuerySet:
+        """Bind named parameters (`$name`) to a new sync QuerySet."""
+        connection = self.connection or get_active_connection(async_mode=False)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.bind(params, **kw_params)
+
+    def where_raw(
+        self,
+        clause: str,
+        params: Optional[dict] = None,
+        **kw_params: Any,
+    ) -> QuerySet:
+        """Append a raw WHERE predicate with optional bound parameters."""
+        connection = self.connection or get_active_connection(async_mode=None)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.where_raw(clause, params, **kw_params)
+
+    def where_raw_sync(
+        self,
+        clause: str,
+        params: Optional[dict] = None,
+        **kw_params: Any,
+    ) -> QuerySet:
+        """Append a raw WHERE predicate with optional bound parameters (sync)."""
+        connection = self.connection or get_active_connection(async_mode=False)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.where_raw(clause, params, **kw_params)
+
+    def with_traversal(
+        self,
+        alias: str,
+        *hops: Any,
+        path: Optional[str] = None,
+        direction: str = "out",
+        target: Any = None,
+        wildcard_fields: bool = True,
+    ) -> QuerySet:
+        """Project a graph traversal expression in SELECT (`<path> AS <alias>`)."""
+        connection = self.connection or get_active_connection(async_mode=None)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.with_traversal(
+            alias,
+            *hops,
+            path=path,
+            direction=direction,
+            target=target,
+            wildcard_fields=wildcard_fields,
+        )
+
+    def with_traversal_sync(
+        self,
+        alias: str,
+        *hops: Any,
+        path: Optional[str] = None,
+        direction: str = "out",
+        target: Any = None,
+        wildcard_fields: bool = True,
+    ) -> QuerySet:
+        """Project a graph traversal expression in SELECT (sync)."""
+        connection = self.connection or get_active_connection(async_mode=False)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.with_traversal(
+            alias,
+            *hops,
+            path=path,
+            direction=direction,
+            target=target,
+            wildcard_fields=wildcard_fields,
+        )
+
+    def project_traversal(
+        self,
+        alias: str,
+        *hops: Any,
+        path: Optional[str] = None,
+        direction: str = "out",
+        target: Any = None,
+        wildcard_fields: bool = True,
+    ) -> QuerySet:
+        """Alias for :meth:`with_traversal`."""
+        return self.with_traversal(
+            alias,
+            *hops,
+            path=path,
+            direction=direction,
+            target=target,
+            wildcard_fields=wildcard_fields,
+        )
+
+    def project_traversal_sync(
+        self,
+        alias: str,
+        *hops: Any,
+        path: Optional[str] = None,
+        direction: str = "out",
+        target: Any = None,
+        wildcard_fields: bool = True,
+    ) -> QuerySet:
+        """Alias for :meth:`with_traversal_sync`."""
+        return self.with_traversal_sync(
+            alias,
+            *hops,
+            path=path,
+            direction=direction,
+            target=target,
+            wildcard_fields=wildcard_fields,
+        )
+
+    def project_edge(
+        self,
+        alias: str,
+        edge: Any,
+        *,
+        direction: str = "out",
+        wildcard_fields: bool = True,
+    ) -> QuerySet:
+        """Project edge records (or nodes) along ``edge`` as ``alias``."""
+        connection = self.connection or get_active_connection(async_mode=None)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.project_edge(
+            alias,
+            edge,
+            direction=direction,
+            wildcard_fields=wildcard_fields,
+        )
+
+    def project_edge_sync(
+        self,
+        alias: str,
+        edge: Any,
+        *,
+        direction: str = "out",
+        wildcard_fields: bool = True,
+    ) -> QuerySet:
+        """Project edge records (or nodes) along ``edge`` as ``alias`` (sync)."""
+        connection = self.connection or get_active_connection(async_mode=False)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.project_edge(
+            alias,
+            edge,
+            direction=direction,
+            wildcard_fields=wildcard_fields,
+        )
+
+    def traverse_from(
+        self,
+        start_record: Any,
+        *hops: Any,
+        path: Optional[str] = None,
+        direction: str = "out",
+        target_model: Optional[Type] = None,
+    ) -> QuerySet:
+        """Traverse from a starting record across one or more arrow hops."""
+        connection = self.connection or get_active_connection(async_mode=None)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.traverse_from(
+            start_record,
+            *hops,
+            path=path,
+            direction=direction,
+            target_model=target_model,
+        )
+
+    def traverse_from_sync(
+        self,
+        start_record: Any,
+        *hops: Any,
+        path: Optional[str] = None,
+        direction: str = "out",
+        target_model: Optional[Type] = None,
+    ) -> QuerySet:
+        """Traverse from a starting record across one or more arrow hops (sync)."""
+        connection = self.connection or get_active_connection(async_mode=False)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.traverse_from(
+            start_record,
+            *hops,
+            path=path,
+            direction=direction,
+            target_model=target_model,
+        )
+
+    def distinct_values(self, *fields: str) -> Union[List[Any], Any]:
+        """Return distinct field values (polyglot)."""
+        connection = self.connection or get_active_connection(async_mode=None)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        if not connection.is_async():
+            return queryset.distinct_values_sync(*fields)
+        return queryset.distinct_values(*fields)
+
+    def distinct_values_sync(self, *fields: str) -> List[Any]:
+        """Return distinct field values synchronously."""
+        connection = self.connection or get_active_connection(async_mode=False)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.distinct_values_sync(*fields)
+
+    def select_value(self, field: Union[str, Any]) -> QuerySet:
+        """Select a single field using SurrealQL ``SELECT VALUE <field>``."""
+        connection = self.connection or get_active_connection(async_mode=None)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.select_value(field)
+
+    def from_only(self, value: bool = True) -> QuerySet:
+        """Emit ``FROM ONLY <target>`` in the generated ``SELECT`` statement."""
+        connection = self.connection or get_active_connection(async_mode=None)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.from_only(value)
+
+    def values_list(
+        self, *fields: Union[str, Any], flat: bool = False
+    ) -> Union[List[Any], Any]:
+        """Return query results as a list of tuples, or a flat list when ``flat=True``."""
+        connection = self.connection or get_active_connection(async_mode=None)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        if not connection.is_async():
+            return queryset.values_list_sync(*fields, flat=flat)
+        return queryset.values_list(*fields, flat=flat)
+
+    def values_list_sync(
+        self, *fields: Union[str, Any], flat: bool = False
+    ) -> List[Any]:
+        """Return query results as a list of tuples or flat list synchronously."""
+        connection = self.connection or get_active_connection(async_mode=False)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.values_list_sync(*fields, flat=flat)
+
+    def values(self, *fields: Union[str, Any]) -> Union[List[Dict[str, Any]], Any]:
+        """Return query results as a list of dicts (polyglot)."""
+        connection = self.connection or get_active_connection(async_mode=None)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        if not connection.is_async():
+            return queryset.values_sync(*fields)
+        return queryset.values(*fields)
+
+    def values_sync(self, *fields: Union[str, Any]) -> List[Dict[str, Any]]:
+        """Return query results as a list of dicts synchronously."""
+        connection = self.connection or get_active_connection(async_mode=False)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.values_sync(*fields)
+
+    def stream(self, dereference: bool = False, raw: bool = False, **kwargs: Any):
+        """Stream all documents in the collection asynchronously."""
+        connection = self.connection or get_active_connection(async_mode=True)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.stream(dereference=dereference, raw=raw, **kwargs)
+
+    def stream_sync(self, dereference: bool = False, raw: bool = False, **kwargs: Any):
+        """Stream all documents in the collection synchronously."""
+        connection = self.connection or get_active_connection(async_mode=False)
+        if self.owner is None:
+            raise RuntimeError("QuerySetDescriptor owner not set")
+        queryset = QuerySet(self.owner, connection)
+        return queryset.stream_sync(dereference=dereference, raw=raw, **kwargs)
+
+    iterator = stream
+    iterator_sync = stream_sync

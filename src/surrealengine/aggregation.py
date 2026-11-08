@@ -4,7 +4,7 @@ This module provides support for building and executing aggregation pipelines
 in SurrealEngine. Aggregation pipelines allow for complex data transformations
 and analysis through a series of stages.
 """
-from .surrealql import escape_literal
+from .surrealql import escape_identifier, escape_literal
 import re
 from typing import TYPE_CHECKING
 
@@ -194,32 +194,33 @@ class AggregationPipeline:
                         # Handle Django-style operators
                         if '__' in field:
                             field_name, op = field.rsplit('__', 1)
+                            f_esc = escape_identifier(str(field_name))
                             if op == 'gt':
-                                where_conditions.append(f"{field_name} > {escape_literal(value)}")
+                                where_conditions.append(f"{f_esc} > {escape_literal(value)}")
                             elif op == 'lt':
-                                where_conditions.append(f"{field_name} < {escape_literal(value)}")
+                                where_conditions.append(f"{f_esc} < {escape_literal(value)}")
                             elif op == 'gte':
-                                where_conditions.append(f"{field_name} >= {escape_literal(value)}")
+                                where_conditions.append(f"{f_esc} >= {escape_literal(value)}")
                             elif op == 'lte':
-                                where_conditions.append(f"{field_name} <= {escape_literal(value)}")
+                                where_conditions.append(f"{f_esc} <= {escape_literal(value)}")
                             elif op == 'ne':
-                                where_conditions.append(f"{field_name} != {escape_literal(value)}")
+                                where_conditions.append(f"{f_esc} != {escape_literal(value)}")
                             elif op == 'in':
-                                where_conditions.append(f"{field_name} IN {escape_literal(value)}")
+                                where_conditions.append(f"{f_esc} IN {escape_literal(value)}")
                             elif op == 'nin':
-                                where_conditions.append(f"{field_name} NOT IN {escape_literal(value)}")
+                                where_conditions.append(f"{f_esc} NOT IN {escape_literal(value)}")
                             elif op == 'contains':
-                                where_conditions.append(f"{field_name} CONTAINS {escape_literal(value)}")
+                                where_conditions.append(f"{f_esc} CONTAINS {escape_literal(value)}")
                             elif op == 'startswith':
-                                where_conditions.append(f"string::starts_with({field_name}, {escape_literal(value)})")
+                                where_conditions.append(f"string::starts_with({f_esc}, {escape_literal(value)})")
                             elif op == 'endswith':
-                                where_conditions.append(f"string::ends_with({field_name}, {escape_literal(value)})")
+                                where_conditions.append(f"string::ends_with({f_esc}, {escape_literal(value)})")
                             else:
                                 # Default to equality
-                                where_conditions.append(f"{field_name} = {escape_literal(value)}")
+                                where_conditions.append(f"{f_esc} = {escape_literal(value)}")
                         else:
                             # Simple equality
-                            where_conditions.append(f"{field} = {escape_literal(value)}")
+                            where_conditions.append(f"{escape_identifier(str(field))} = {escape_literal(value)}")
                     
                     where_clause = f"WHERE {' AND '.join(where_conditions)}"
                     
@@ -254,16 +255,17 @@ class AggregationPipeline:
                 # Handle GROUP BY stage
                 by_fields = stage['by_fields']
                 aggregations = stage['aggregations']
+                escaped_by_fields = [escape_identifier(str(f)) for f in by_fields] if by_fields else []
                 
                 # Build the GROUP BY clause or GROUP ALL
-                if by_fields:
-                    group_clause = f"GROUP BY {', '.join(by_fields)}"
+                if escaped_by_fields:
+                    group_clause = f"GROUP BY {', '.join(escaped_by_fields)}"
                 else:
                     # If no explicit group fields but aggregations exist with array functions,
                     # we can use GROUP ALL to enable row-collection semantics.
                     group_clause = "GROUP ALL"
                 
-                if by_fields or aggregations:
+                if escaped_by_fields or aggregations:
                     # Inject group clause if not already present
                     upper = rest_part.upper()
                     if "GROUP BY" in upper or "GROUP ALL" in upper:
@@ -284,11 +286,11 @@ class AggregationPipeline:
                 # Build the SELECT part with aggregations
                 if aggregations:
                     # Start with the group by fields
-                    select_fields = by_fields.copy() if by_fields else []
+                    select_fields = escaped_by_fields.copy()
                     
                     # Add the aggregations
                     for name, agg in aggregations.items():
-                        select_fields.append(f"{agg} AS {name}")
+                        select_fields.append(f"{agg} AS {escape_identifier(str(name))}")
                     
                     # Replace the SELECT part
                     select_part = f"SELECT {', '.join(select_fields)}"
@@ -303,12 +305,13 @@ class AggregationPipeline:
                     
                     # Add the projections
                     for name, expr in fields.items():
+                        escaped_name = escape_identifier(str(name))
                         if expr is True:
                             # Include the field as is
-                            select_fields.append(name)
+                            select_fields.append(escaped_name)
                         else:
                             # Include the field with an expression
-                            select_fields.append(f"{expr} AS {name}")
+                            select_fields.append(f"{expr} AS {escaped_name}")
                     
                     # Replace the SELECT part
                     select_part = f"SELECT {', '.join(select_fields)}"
@@ -324,26 +327,27 @@ class AggregationPipeline:
                         # Handle Django-style operators
                         if '__' in field:
                             field_name, op = field.rsplit('__', 1)
+                            f_esc = escape_identifier(str(field_name))
                             if op == 'gt':
-                                having_conditions.append(f"{field_name} > {escape_literal(value)}")
+                                having_conditions.append(f"{f_esc} > {escape_literal(value)}")
                             elif op == 'lt':
-                                having_conditions.append(f"{field_name} < {escape_literal(value)}")
+                                having_conditions.append(f"{f_esc} < {escape_literal(value)}")
                             elif op == 'gte':
-                                having_conditions.append(f"{field_name} >= {escape_literal(value)}")
+                                having_conditions.append(f"{f_esc} >= {escape_literal(value)}")
                             elif op == 'lte':
-                                having_conditions.append(f"{field_name} <= {escape_literal(value)}")
+                                having_conditions.append(f"{f_esc} <= {escape_literal(value)}")
                             elif op == 'ne':
-                                having_conditions.append(f"{field_name} != {escape_literal(value)}")
+                                having_conditions.append(f"{f_esc} != {escape_literal(value)}")
                             elif op == 'in':
-                                having_conditions.append(f"{field_name} IN {escape_literal(value)}")
+                                having_conditions.append(f"{f_esc} IN {escape_literal(value)}")
                             elif op == 'nin':
-                                having_conditions.append(f"{field_name} NOT IN {escape_literal(value)}")
+                                having_conditions.append(f"{f_esc} NOT IN {escape_literal(value)}")
                             else:
                                 # Default to equality
-                                having_conditions.append(f"{field_name} = {escape_literal(value)}")
+                                having_conditions.append(f"{f_esc} = {escape_literal(value)}")
                         else:
                             # Simple equality
-                            having_conditions.append(f"{field} = {escape_literal(value)}")
+                            having_conditions.append(f"{escape_identifier(str(field))} = {escape_literal(value)}")
                     
                     # For SurrealDB, HAVING is implemented as a WHERE clause on the aggregated results
                     # We need to wrap the entire query in a subquery and apply WHERE on it
@@ -360,7 +364,7 @@ class AggregationPipeline:
                     
                     # Add the sort fields
                     for field, direction in fields.items():
-                        order_by_parts.append(f"{field} {direction}")
+                        order_by_parts.append(f"{escape_identifier(str(field))} {direction}")
                     
                     order_by_clause = f"ORDER BY {', '.join(order_by_parts)}"
                     
@@ -419,7 +423,7 @@ class AggregationPipeline:
                 index = stage['index']
                 
                 # Build the WITH clause
-                with_clause = f"WITH INDEX {index}"
+                with_clause = f"WITH INDEX {escape_identifier(str(index))}"
                 
                 # Check if there's already a WITH clause
                 if "WITH" in rest_part.upper():

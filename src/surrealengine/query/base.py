@@ -1,12 +1,18 @@
 from ..base_query import BaseQuerySet
-from typing import Any, Dict, List, Optional, Type, Union, TYPE_CHECKING, cast
+from typing import Any, Dict, List, Optional, Tuple, Type, Union, TYPE_CHECKING, cast
 from ..exceptions import MultipleObjectsReturned, DoesNotExist
 from ..fields import ReferenceField
 from surrealdb import RecordID
 import json
 import asyncio
 import logging
-from ..surrealql import escape_literal
+from ..surrealql import (
+    escape_identifier,
+    escape_literal,
+    escape_record_id_str,
+    format_traversal_path,
+    resolve_record_target,
+)
 
 if TYPE_CHECKING:
     from ..query_expressions import Q
@@ -16,32 +22,33 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _normalize_query_result(result: Any) -> List[dict]:
-    """Unwrap a surrealdb query result to a flat list of row dicts.
+def _normalize_query_result(result: Any) -> List[Any]:
+    """Unwrap a surrealdb query result to a flat list of rows or values.
 
     SDK 3.x ``query()`` returns ``list[list[dict]]`` (one inner list per
     statement).  Embedded sync may return a flat ``list[dict]`` directly.
-    This helper handles both shapes so callers don't need to repeat the
-    same 10-line extraction block.
+    ``SELECT VALUE`` and ``FROM ONLY`` may return flat scalars or a single dict.
     """
     if result is None:
         return []
 
-    # Fast path: already a list of dicts (embedded sync)
+    # Fast path: already a list of dicts (embedded sync or FROM ONLY)
     if isinstance(result, list):
         if result and isinstance(result[0], dict):
             return result
-        # Slow path: list[list[dict]] — take the last non-empty list
+        # Slow path: list[list[...]] — take the last list statement result
         for part in reversed(result):
             if isinstance(part, list):
                 return part
+        non_none = [part for part in result if part is not None]
+        if non_none:
+            return non_none
         return []
 
-    # Rare: single dict (shouldn't happen with modern SDK, but be safe)
     if isinstance(result, dict):
         return [result]
 
-    return []
+    return [result]
 
 
 class _LiveBackpressureQueue(asyncio.Queue):
@@ -157,41 +164,79 @@ class QuerySet(BaseQuerySet):
         )
         return clone
 
-    def out(self, target: Union[str, Type, None] = None) -> "QuerySet":
-        """Traverse outgoing edges or nodes.
+    def out(self, target: Union[str, Type, None] = None, *more_targets: Any) -> "QuerySet":
+        """Traverse outgoing edges or nodes (supports single or multi-hop targets).
 
         Args:
             target: The relation or document class to traverse to, or a string table name.
                    If None, traverses outgoing edges generally (->?).
+            *more_targets: Optional additional outgoing hop targets.
 
         Returns:
             A cloned QuerySet with the traversal appended.
         """
-        return self._append_traversal("->", target)
+        result = self._append_traversal("->", target)
+        for next_target in more_targets:
+            result = result._append_traversal("->", next_target)
+        return result
 
-    def in_(self, target: Union[str, Type, None] = None) -> "QuerySet":
-        """Traverse incoming edges or nodes.
+    def in_(self, target: Union[str, Type, None] = None, *more_targets: Any) -> "QuerySet":
+        """Traverse incoming edges or nodes (supports single or multi-hop targets).
 
         Args:
             target: The relation or document class to traverse from, or a string table name.
                    If None, traverses incoming edges generally (<-?).
+            *more_targets: Optional additional incoming hop targets.
 
         Returns:
             A cloned QuerySet with the traversal appended.
         """
-        return self._append_traversal("<-", target)
+        result = self._append_traversal("<-", target)
+        for next_target in more_targets:
+            result = result._append_traversal("<-", next_target)
+        return result
 
-    def both(self, target: Union[str, Type, None] = None) -> "QuerySet":
-        """Traverse both incoming and outgoing edges or nodes.
+    def both(self, target: Union[str, Type, None] = None, *more_targets: Any) -> "QuerySet":
+        """Traverse both incoming and outgoing edges or nodes (supports single or multi-hop targets).
 
         Args:
             target: The relation or document class to traverse, or a string table name.
                    If None, traverses edges generally (<->?).
+            *more_targets: Optional additional bidirectional hop targets.
 
         Returns:
             A cloned QuerySet with the traversal appended.
         """
-        return self._append_traversal("<->", target)
+        result = self._append_traversal("<->", target)
+        for next_target in more_targets:
+            result = result._append_traversal("<->", next_target)
+        return result
+
+    def traverse_from(
+        self,
+        start_record: Any,
+        *hops: Any,
+        path: Optional[str] = None,
+        direction: str = "out",
+        target_model: Optional[Type] = None,
+    ) -> "QuerySet":
+        """Configure a multi-hop graph traversal starting from ``start_record`` in the ``FROM`` clause.
+
+        Emits ``SELECT * FROM <escaped_start_record><arrow_path> [WHERE ...] [ORDER BY ...] [LIMIT ...]``.
+        """
+        clone = self._clone()
+        escaped_start = resolve_record_target(
+            start_record, table=self.document_class._get_collection_name()
+        )
+        hop_args = (path,) if path is not None and not hops else hops
+        formatted_path = format_traversal_path(
+            *hop_args, direction=direction, target=target_model
+        )
+        clone._from_traversal_target = f"{escaped_start}{formatted_path}"
+        if target_model is not None and hasattr(target_model, "_get_collection_name"):
+            clone.document_class = target_model
+            clone._traversal_target_is_model = True
+        return clone
 
     def _append_traversal(
         self, direction: str, target: Union[str, Type, None]
@@ -215,19 +260,43 @@ class QuerySet(BaseQuerySet):
         """
         clone = self._clone()
 
+        from_target = getattr(clone, "_from_traversal_target", None)
+        if from_target:
+            if target is None:
+                step = "?"
+            elif hasattr(target, "_get_collection_name"):
+                step = escape_identifier(str(target._get_collection_name()))
+                clone.document_class = target
+                clone._traversal_target_is_model = True
+            elif isinstance(target, (tuple, list)):
+                step = format_traversal_path(target, direction=direction)
+                if step.startswith(direction):
+                    step = step[len(direction):]
+            else:
+                step = escape_identifier(str(target))
+
+            if from_target.endswith(f"{direction}?"):
+                clone._from_traversal_target = from_target[:-1] + step
+            else:
+                clone._from_traversal_target = from_target + f"{direction}{step}{direction}?"
+            return clone
+
         current_path = getattr(clone, "_traversal_path", "") or ""
 
         if target is None:
             # Wildcard traversal
             new_step = f"{direction}?"
+        elif isinstance(target, (tuple, list)):
+            new_step = format_traversal_path(target, direction=direction)
         elif isinstance(target, str):
-            # String is treated as an edge name
-            # Append ->edge->? to traverse through edge to any node
-            # This enables proper chaining of traversals
-            new_step = f"{direction}{target}{direction}?"
+            if "->" in target or "<-" in target:
+                new_step = format_traversal_path(target, direction=direction)
+            else:
+                safe_edge = escape_identifier(target)
+                new_step = f"{direction}{safe_edge}{direction}?"
         elif hasattr(target, "_get_collection_name"):
             # Model class - get its collection name as destination
-            step = target._get_collection_name()
+            step = escape_identifier(str(target._get_collection_name()))
             # Check if current path ends with ->? from a previous edge traversal
             # If so, replace the ? with the actual table name
             if current_path.endswith("->?"):
@@ -253,7 +322,7 @@ class QuerySet(BaseQuerySet):
                 return clone
             new_step = f"{direction}{step}"
         else:
-            step = str(target)
+            step = escape_identifier(str(target))
             new_step = f"{direction}{step}"
 
         clone._traversal_path = current_path + new_step
@@ -288,23 +357,20 @@ class QuerySet(BaseQuerySet):
         # Determine destination table for the arrow path
         # If dst is a RecordID, use table_name. If string, parse it.
         if isinstance(dst, RecordID):
-            dst_str = str(dst)
-            dst_table = dst.table_name
+            dst_str = escape_record_id_str(dst)
+            dst_table = escape_identifier(str(dst.table_name))
         else:
-            dst_str = str(dst)
-            if ":" in dst_str:
-                dst_table = dst_str.split(":")[0]
+            dst_str = escape_record_id_str(str(dst))
+            if ":" in str(dst):
+                dst_table = escape_identifier(str(dst).split(":")[0])
             else:
-                # Fallback: if ambiguous, we might omit the target table in the arrow path
-                # but standard idiom usually includes it: ->edge->target
-                # Let's assume the user knows what they are doing if they pass a raw ID,
-                # but valid RecordIDs are best.
                 dst_table = "?"
 
         # Construct the shortest path idiom
         # Example: id.{..+shortest=person:star}->knows->person
         # We assume 'edge' is the relationship name.
-        path = f"id.{{..+shortest={dst_str}}}->{edge}->{dst_table}"
+        safe_edge = escape_identifier(str(edge))
+        path = f"id.{{..+shortest={dst_str}}}->{safe_edge}->{dst_table}"
 
         return qs.traverse(path)
 
@@ -1040,15 +1106,42 @@ class QuerySet(BaseQuerySet):
 
             return documents
 
+    def _exec_query_sync(self, conn_or_sql: Any, sql: Optional[str] = None) -> Any:
+        if sql is None:
+            sql_str = str(conn_or_sql)
+            conn = self._get_execution_connection(self.document_class)
+        else:
+            conn = conn_or_sql
+            sql_str = sql
+        if getattr(self, "_query_params", None):
+            return conn.client.query(sql_str, self._query_params)
+        return conn.client.query(sql_str)
+
+    async def _exec_query_async(self, conn_or_sql: Any, sql: Optional[str] = None) -> Any:
+        if sql is None:
+            sql_str = str(conn_or_sql)
+            conn = self._get_execution_connection(self.document_class)
+        else:
+            conn = conn_or_sql
+            sql_str = sql
+        if getattr(self, "_query_params", None):
+            return await conn.client.query(sql_str, self._query_params)
+        return await conn.client.query(sql_str)
+
     def _has_partial_projection(self) -> bool:
         """True if the query projects a subset of fields rather than whole rows.
 
         Partial rows must be passed to ``from_db(..., partial=True)`` so missing
         required fields don't fail validation. This is the case for explicit
-        ``.select(...)`` and also for ``GROUP BY``, which on SurrealDB 3.x must
-        project the grouped fields instead of ``*``.
+        ``.select(...)`` and also for ``GROUP BY`` or field-level ``DISTINCT``,
+        which on SurrealDB 3.x project the grouped/distinct fields instead of ``*``.
         """
-        return self.select_fields is not None or bool(self.group_by_fields)
+        distinct_val = getattr(self, "distinct_value", None)
+        return (
+            self.select_fields is not None
+            or bool(self.group_by_fields)
+            or bool(distinct_val and distinct_val != "*")
+        )
 
     def _build_query(self) -> str:
         """Build the query string with performance optimizations.
@@ -1066,7 +1159,7 @@ class QuerySet(BaseQuerySet):
 
         # Fall back to regular query building
         # SurrealQL does not support SQL-style SELECT DISTINCT for full rows.
-        # When traversal uniqueness is requested, we will deduplicate by grouping on id.
+        from_traversal_target = getattr(self, "_from_traversal_target", None)
         from_part = (
             getattr(self, "_base_table", None)
             or self.document_class._get_collection_name()
@@ -1074,7 +1167,19 @@ class QuerySet(BaseQuerySet):
 
         # If traversal is configured, render it in the SELECT projection, not in FROM
         traversal = getattr(self, "_traversal_path", None)
-        if traversal:
+        distinct_val: Optional[str] = getattr(self, "distinct_value", None)
+        distinct_fields: List[str] = []
+        if distinct_val and distinct_val != "*" and not traversal:
+            distinct_fields = [
+                escape_identifier(f.strip())
+                for f in distinct_val.split(",")
+                if f.strip()
+            ]
+
+        select_val_kw = self._format_select_value_expr()
+        if select_val_kw:
+            select_keyword = select_val_kw
+        elif traversal and not from_traversal_target:
             max_depth = getattr(self, "_traversal_max_depth", None)
             if max_depth and max_depth > 1:
                 simple = traversal.strip()
@@ -1087,6 +1192,8 @@ class QuerySet(BaseQuerySet):
             # Must select ID to allow mapping results back to objects/identifying rows
             # Use .* to force fetching all fields of the target node
             select_keyword = f"SELECT id, {traversal_to_use}.* AS traversed"
+        elif distinct_fields:
+            select_keyword = f"SELECT {', '.join(distinct_fields)}"
         elif self.select_fields:
             select_keyword = f"SELECT {', '.join(self.select_fields)}"
         elif self.group_by_fields:
@@ -1104,19 +1211,17 @@ class QuerySet(BaseQuerySet):
         else:
             select_keyword = "SELECT *"
 
-        # Apply DISTINCT
-        distinct_val: Optional[str] = getattr(self, "distinct_value", None)
-        if distinct_val and not traversal:
-            if distinct_val == "*":
-                select_keyword = "SELECT DISTINCT *"
-            else:
-                select_keyword = f"SELECT DISTINCT {distinct_val}"
-
         # Build OMIT clause
-        if self.omit_fields:
+        if self.omit_fields and not select_val_kw:
             select_keyword += f" OMIT {', '.join(self.omit_fields)}"
 
-        select_query = f"{select_keyword} FROM {from_part}"
+        from_target_sql = (
+            from_traversal_target
+            if from_traversal_target
+            else escape_identifier(str(from_part))
+        )
+        from_kw = "FROM ONLY" if getattr(self, "_from_only", False) else "FROM"
+        select_query = f"{select_keyword} {from_kw} {from_target_sql}"
 
         version_clause = self._build_version_clause()
         if version_clause:
@@ -1128,6 +1233,20 @@ class QuerySet(BaseQuerySet):
 
         # Add other clauses from _build_clauses
         clauses = self._build_clauses()
+        if (
+            getattr(self, "_from_only", False)
+            and "LIMIT" not in clauses
+            and not from_traversal_target
+            and ":" not in str(from_part)
+        ):
+            clauses["LIMIT"] = "LIMIT 1"
+
+        # On SurrealDB 3.x, field-level DISTINCT is executed via GROUP BY <fields>
+        if distinct_fields and "GROUP BY" not in clauses:
+            clauses = {
+                "GROUP BY": f"GROUP BY {', '.join(distinct_fields)}",
+                **clauses,
+            }
 
         # Auto-fetch traversal alias ensuring hydration
         if traversal:
@@ -1181,7 +1300,7 @@ class QuerySet(BaseQuerySet):
             return pa.Table.from_pylist([])
 
         # Fallback to standard SDK (Level 1 Zero-Copy / ODM Bypass)
-        results = await exec_connection.client.query(query)
+        results = await self._exec_query_async(exec_connection, query)
 
         rows = _normalize_query_result(results)
         if not rows:
@@ -1209,7 +1328,7 @@ class QuerySet(BaseQuerySet):
 
         query = self._build_query()
         exec_connection = self._get_execution_connection(self.document_class)
-        results = exec_connection.client.query(query)
+        results = self._exec_query_sync(exec_connection, query)
 
         rows = _normalize_query_result(results)
         if not rows:
@@ -1264,6 +1383,23 @@ class QuerySet(BaseQuerySet):
         arrow_table = self.to_arrow_sync()
         return pl.from_arrow(arrow_table)
 
+    @staticmethod
+    def _deduplicate_rows(rows: List[Any]) -> List[Any]:
+        seen: set = set()
+        deduped: List[Any] = []
+        for row in rows:
+            if isinstance(row, dict) and "id" in row and row["id"] is not None:
+                key = ("id", str(row["id"]))
+            else:
+                try:
+                    key = ("json", json.dumps(row, sort_keys=True, default=str))
+                except Exception:
+                    key = ("repr", repr(row))
+            if key not in seen:
+                seen.add(key)
+                deduped.append(row)
+        return deduped
+
     def all(self, dereference: bool = False, **kwargs: Any) -> Union[List[Any], Any]:  # type: ignore[override]
         """Execute the query and return all results.
 
@@ -1281,13 +1417,13 @@ class QuerySet(BaseQuerySet):
         if not self.connection.is_async():
             return self.all_sync(dereference=dereference, **kwargs)
 
-        return self._all_async(dereference=dereference)
+        return self._all_async(dereference=dereference, **kwargs)
 
     async def _all_async(self, dereference: bool = False, **kwargs: Any) -> List[Any]:
         """Internal async implementation of all()."""
         query = self._build_query()
         exec_connection = self._get_execution_connection(self.document_class)
-        results = await exec_connection.client.query(query)
+        results = await self._exec_query_async(exec_connection, query)
 
         rows = _normalize_query_result(results)
         if not rows:
@@ -1306,16 +1442,39 @@ class QuerySet(BaseQuerySet):
                         traversed_rows.append(val)
             rows = traversed_rows
 
+            if getattr(self, "_traversal_unique", False):
+                rows = self._deduplicate_rows(rows)
+
             if not getattr(self, "_traversal_target_is_model", False):
                 return rows
 
-        is_partial = self._has_partial_projection()
-        processed_results = [
-            self.document_class.from_db(
-                doc, dereference=dereference, partial=is_partial
+        if getattr(self, "distinct_value", None) == "*":
+            rows = self._deduplicate_rows(rows)
+
+        if (
+            kwargs.get("raw")
+            or getattr(self, "_select_value_field", None)
+            or (
+                getattr(self, "_from_traversal_target", None)
+                and kwargs.get("hydrate") is False
             )
-            for doc in rows
-        ]
+        ):
+            return rows
+
+        is_partial = self._has_partial_projection()
+        processed_results = []
+        for doc in rows:
+            try:
+                processed_results.append(
+                    self.document_class.from_db(
+                        doc, dereference=dereference, partial=is_partial
+                    )
+                )
+            except Exception:
+                if getattr(self, "_from_traversal_target", None):
+                    processed_results.append(doc)
+                else:
+                    raise
         return processed_results
 
     def all_sync(self, dereference: bool = False, **kwargs: Any) -> List[Any]:
@@ -1333,7 +1492,7 @@ class QuerySet(BaseQuerySet):
         """
         query = self._build_query()
         exec_connection = self._get_execution_connection(self.document_class)
-        results = exec_connection.client.query(query)
+        results = self._exec_query_sync(exec_connection, query)
 
         rows = _normalize_query_result(results)
         if not rows:
@@ -1352,17 +1511,175 @@ class QuerySet(BaseQuerySet):
                         traversed_rows.append(val)
             rows = traversed_rows
 
+            if getattr(self, "_traversal_unique", False):
+                rows = self._deduplicate_rows(rows)
+
             if not getattr(self, "_traversal_target_is_model", False):
                 return rows
 
-        is_partial = self._has_partial_projection()
-        processed_results = [
-            self.document_class.from_db(
-                doc, dereference=dereference, partial=is_partial
+        if getattr(self, "distinct_value", None) == "*":
+            rows = self._deduplicate_rows(rows)
+
+        if (
+            kwargs.get("raw")
+            or getattr(self, "_select_value_field", None)
+            or (
+                getattr(self, "_from_traversal_target", None)
+                and kwargs.get("hydrate") is False
             )
-            for doc in rows
-        ]
+        ):
+            return rows
+
+        is_partial = self._has_partial_projection()
+        processed_results = []
+        for doc in rows:
+            try:
+                processed_results.append(
+                    self.document_class.from_db(
+                        doc, dereference=dereference, partial=is_partial
+                    )
+                )
+            except Exception:
+                if getattr(self, "_from_traversal_target", None):
+                    processed_results.append(doc)
+                else:
+                    raise
         return processed_results
+
+    def _hydrate_stream_row(
+        self,
+        row: Any,
+        *,
+        dereference: bool = False,
+        raw: bool = False,
+        is_partial: bool = False,
+    ) -> Any:
+        if (
+            raw
+            or getattr(self, "_select_value_field", None)
+            or not isinstance(row, dict)
+        ):
+            return row
+        try:
+            return self.document_class.from_db(
+                row, dereference=dereference, partial=is_partial
+            )
+        except Exception:
+            if getattr(self, "_from_traversal_target", None):
+                return row
+            raise
+
+    async def stream(
+        self, dereference: bool = False, raw: bool = False, **kwargs: Any
+    ):
+        """Stream query results asynchronously row-by-row using SDK 3.0.0 ``rows()``.
+
+        Automatically cancels the server stream when the caller breaks out of the
+        ``async for`` loop early.
+        """
+        if getattr(self, "_traversal_path", None) or getattr(
+            self, "distinct_value", None
+        ) == "*":
+            for item in await self._all_async(dereference=dereference, raw=raw, **kwargs):
+                yield item
+            return
+
+        query = self._build_query()
+        exec_connection = self._get_execution_connection(self.document_class)
+        params = getattr(self, "_query_params", None) or None
+        is_partial = self._has_partial_projection()
+
+        client = getattr(exec_connection, "client", None)
+        if client is not None and hasattr(client, "query_stream"):
+            stream_cm = client.query_stream(query, params)
+            async with stream_cm as rows_iter:
+                async for row in rows_iter:
+                    if row is None and getattr(self, "_from_only", False):
+                        continue
+                    yield self._hydrate_stream_row(
+                        row,
+                        dereference=dereference,
+                        raw=raw,
+                        is_partial=is_partial,
+                    )
+            return
+
+        for item in await self._all_async(dereference=dereference, raw=raw, **kwargs):
+            yield item
+
+    def stream_sync(
+        self, dereference: bool = False, raw: bool = False, **kwargs: Any
+    ):
+        """Stream query results synchronously row-by-row using SDK 3.0.0 ``rows()``.
+
+        Automatically closes the stream when the caller breaks out of the ``for``
+        loop early.
+        """
+        if getattr(self, "_traversal_path", None) or getattr(
+            self, "distinct_value", None
+        ) == "*":
+            for item in self.all_sync(dereference=dereference, raw=raw, **kwargs):
+                yield item
+            return
+
+        query = self._build_query()
+        exec_connection = self._get_execution_connection(self.document_class)
+        params = getattr(self, "_query_params", None) or None
+        is_partial = self._has_partial_projection()
+
+        client = getattr(exec_connection, "client", None)
+        if client is not None and hasattr(client, "query_stream"):
+            stream_cm = client.query_stream(query, params)
+            with stream_cm as rows_iter:
+                for row in rows_iter:
+                    if row is None and getattr(self, "_from_only", False):
+                        continue
+                    yield self._hydrate_stream_row(
+                        row,
+                        dereference=dereference,
+                        raw=raw,
+                        is_partial=is_partial,
+                    )
+            return
+
+        for item in self.all_sync(dereference=dereference, raw=raw, **kwargs):
+            yield item
+
+    iterator = stream
+    iterator_sync = stream_sync
+
+    def distinct_values(self, field: str) -> Union[List[Any], Any]:
+        """Return a flat list of distinct values for ``field`` (polyglot sync/async)."""
+        if not self.connection.is_async():
+            return self.distinct_values_sync(field)
+        return self._distinct_values_async(field)
+
+    async def _distinct_values_async(self, field: str) -> List[Any]:
+        field_name = field.name if hasattr(field, "name") else str(field).strip()
+        qs = self.distinct(field_name)
+        query = qs._build_query()
+        exec_connection = qs._get_execution_connection(self.document_class)
+        result = await qs._exec_query_async(exec_connection, query)
+        rows = _normalize_query_result(result)
+        values: List[Any] = []
+        for row in rows:
+            if isinstance(row, dict) and field_name in row:
+                values.append(row[field_name])
+        return values
+
+    def distinct_values_sync(self, field: str) -> List[Any]:
+        """Return a flat list of distinct values for ``field`` synchronously."""
+        field_name = field.name if hasattr(field, "name") else str(field).strip()
+        qs = self.distinct(field_name)
+        query = qs._build_query()
+        exec_connection = qs._get_execution_connection(self.document_class)
+        result = qs._exec_query_sync(exec_connection, query)
+        rows = _normalize_query_result(result)
+        values: List[Any] = []
+        for row in rows:
+            if isinstance(row, dict) and field_name in row:
+                values.append(row[field_name])
+        return values
 
     def count(self) -> Union[int, Any]:  # type: ignore[override]
         """Count documents matching the query.
@@ -1407,9 +1724,8 @@ class QuerySet(BaseQuerySet):
 
     async def _count_async(self) -> int:
         """Internal async implementation of count()."""
-        count_query = (
-            f"SELECT count() FROM {self.document_class._get_collection_name()}"
-        )
+        collection_name = self.document_class._get_collection_name()
+        count_query = f"SELECT count() FROM {escape_identifier(str(collection_name))}"
 
         version_clause = self._build_version_clause()
         if version_clause:
@@ -1420,7 +1736,7 @@ class QuerySet(BaseQuerySet):
             count_query += f" WHERE {' AND '.join(conditions)}"
 
         exec_connection = self._get_execution_connection(self.document_class)
-        result = await exec_connection.client.query(count_query)
+        result = await self._exec_query_async(exec_connection, count_query)
 
         return self._extract_count_value(result)
 
@@ -1433,9 +1749,8 @@ class QuerySet(BaseQuerySet):
         Returns:
             Number of matching documents
         """
-        count_query = (
-            f"SELECT count() FROM {self.document_class._get_collection_name()}"
-        )
+        collection_name = self.document_class._get_collection_name()
+        count_query = f"SELECT count() FROM {escape_identifier(str(collection_name))}"
 
         version_clause = self._build_version_clause()
         if version_clause:
@@ -1446,9 +1761,246 @@ class QuerySet(BaseQuerySet):
             count_query += f" WHERE {' AND '.join(conditions)}"
 
         exec_connection = self._get_execution_connection(self.document_class)
-        result = exec_connection.client.query(count_query)
+        result = self._exec_query_sync(exec_connection, count_query)
 
         return self._extract_count_value(result)
+
+    def exists(self, **kwargs: Any) -> Union[bool, Any]:
+        """Check whether at least one document matches the query (polyglot sync/async)."""
+        if not self.connection.is_async():
+            return self.exists_sync(**kwargs)
+        return self._exists_async(**kwargs)
+
+    async def _exists_async(self, **kwargs: Any) -> bool:
+        qs = self.filter(**kwargs) if kwargs else self._clone()
+        qs.limit_value = 1
+        qs.select_fields = ["id"]
+        query = qs._build_query()
+        exec_connection = qs._get_execution_connection(self.document_class)
+        result = await qs._exec_query_async(exec_connection, query)
+        return bool(_normalize_query_result(result))
+
+    def exists_sync(self, **kwargs: Any) -> bool:
+        """Check whether at least one document matches the query synchronously."""
+        qs = self.filter(**kwargs) if kwargs else self._clone()
+        qs.limit_value = 1
+        qs.select_fields = ["id"]
+        query = qs._build_query()
+        exec_connection = qs._get_execution_connection(self.document_class)
+        result = qs._exec_query_sync(exec_connection, query)
+        return bool(_normalize_query_result(result))
+
+    def edge_exists(
+        self,
+        source: Any = None,
+        target: Any = None,
+        **filters: Any,
+    ) -> Union[bool, Any]:
+        """Check whether at least one relation/edge exists between *source* (``in``) and *target* (``out``)."""
+        qs = self.where_edge(source=source, target=target, **filters)
+        return qs.exists()
+
+    def edge_exists_sync(
+        self,
+        source: Any = None,
+        target: Any = None,
+        **filters: Any,
+    ) -> bool:
+        """Check synchronously whether at least one relation/edge exists between *source* and *target*."""
+        qs = self.where_edge(source=source, target=target, **filters)
+        return qs.exists_sync()
+
+    def get_edge(
+        self,
+        source: Any = None,
+        target: Any = None,
+        **filters: Any,
+    ) -> Union[Any, Any]:
+        """Fetch the first relation/edge matching *source* (``in``), *target* (``out``), and *filters*."""
+        qs = self.where_edge(source=source, target=target, **filters)
+        return qs.first()
+
+    def get_edge_sync(
+        self,
+        source: Any = None,
+        target: Any = None,
+        **filters: Any,
+    ) -> Any:
+        """Synchronously fetch the first relation/edge matching *source*, *target*, and *filters*."""
+        qs = self.where_edge(source=source, target=target, **filters)
+        return qs.first_sync()
+
+    def _prepare_partial_update_payload(
+        self,
+        record_id: Any,
+        values: Any = None,
+        *,
+        mode: str = "set",
+        returning: Optional[str] = "after",
+        **kwargs: Any,
+    ) -> Tuple[str, Dict[str, Any]]:
+        """Build a parameterized partial-update statement and bound variables."""
+        from ..document import serialize_http_safe
+        from ..expr import Expr
+        from ..surrealql import build_partial_update_statement
+
+        collection = (
+            self.document_class._get_collection_name()
+            if self.document_class is not None
+            else None
+        )
+        normalized_mode = (mode or "set").strip().lower()
+        if "set_fields" in kwargs:
+            values = kwargs.pop("set_fields")
+            normalized_mode = "set"
+        elif "merge_fields" in kwargs:
+            values = kwargs.pop("merge_fields")
+            normalized_mode = "merge"
+        elif "content" in kwargs:
+            values = kwargs.pop("content")
+            normalized_mode = "content"
+        elif "patch" in kwargs:
+            values = kwargs.pop("patch")
+            normalized_mode = "patch"
+        if "mode" in kwargs:
+            normalized_mode = kwargs.pop("mode").strip().lower()
+
+        if normalized_mode == "patch":
+            if values is None:
+                raise ValueError("partial_update(mode='patch') requires patch operations in 'values'")
+            safe_ops = serialize_http_safe(list(values))
+            return build_partial_update_statement(
+                record_id,
+                safe_ops,
+                table=collection,
+                mode="patch",
+                returning=returning,
+            )
+
+        merged: Dict[str, Any] = {}
+        if isinstance(values, dict):
+            merged.update(values)
+        elif values is not None:
+            raise ValueError("values must be a dict for mode='set', 'merge', or 'content'")
+        if kwargs:
+            merged.update(kwargs)
+
+        converted: Dict[str, Any] = {}
+        fields_map = getattr(self.document_class, "_fields", {}) or {}
+        for k, v in merged.items():
+            field_obj = fields_map.get(k)
+            if field_obj is None:
+                for f_obj in fields_map.values():
+                    if getattr(f_obj, "db_field", None) == k:
+                        field_obj = f_obj
+                        break
+            db_key = (
+                str(field_obj.db_field)
+                if field_obj is not None and getattr(field_obj, "db_field", None)
+                else str(k)
+            )
+            if isinstance(v, Expr):
+                converted[db_key] = v
+            else:
+                db_val = v
+                if field_obj is not None and hasattr(field_obj, "to_db"):
+                    try:
+                        db_val = field_obj.to_db(v)
+                    except Exception:
+                        db_val = v
+                converted[db_key] = serialize_http_safe(db_val)
+
+        return build_partial_update_statement(
+            record_id,
+            converted,
+            table=collection,
+            mode=normalized_mode,
+            returning=returning,
+        )
+
+    def _hydrate_action_result(
+        self,
+        raw_result: Any,
+        returning: Optional[str] = "after",
+        hydrate: bool = True,
+    ) -> Any:
+        """Normalize and optionally hydrate the result of a partial update or action template."""
+        if returning is not None and str(returning).strip().lower() == "none":
+            return None
+        rows = _normalize_query_result(raw_result)
+        if not rows:
+            return None
+        if not hydrate or (returning is not None and str(returning).strip().lower() == "diff"):
+            return rows[0] if len(rows) == 1 else rows
+        hydrated = [
+            self.document_class.from_db(row)
+            if isinstance(row, dict) and self.document_class is not None
+            else row
+            for row in rows
+        ]
+        return hydrated[0] if len(hydrated) == 1 else hydrated
+
+    def partial_update(
+        self,
+        record_id: Any,
+        values: Any = None,
+        *,
+        mode: str = "set",
+        returning: Optional[str] = "after",
+        hydrate: bool = True,
+        **kwargs: Any,
+    ) -> Union[Any, Any]:
+        """Apply a partial update (SET / MERGE / CONTENT / PATCH) to a bound record ID (polyglot)."""
+        if not self.connection.is_async():
+            return self.partial_update_sync(
+                record_id,
+                values,
+                mode=mode,
+                returning=returning,
+                hydrate=hydrate,
+                **kwargs,
+            )
+        return self._partial_update_async(
+            record_id,
+            values,
+            mode=mode,
+            returning=returning,
+            hydrate=hydrate,
+            **kwargs,
+        )
+
+    async def _partial_update_async(
+        self,
+        record_id: Any,
+        values: Any = None,
+        *,
+        mode: str = "set",
+        returning: Optional[str] = "after",
+        hydrate: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        sql, params = self._prepare_partial_update_payload(
+            record_id, values, mode=mode, returning=returning, **kwargs
+        )
+        raw = await self.connection.client.query(sql, params)
+        return self._hydrate_action_result(raw, returning=returning, hydrate=hydrate)
+
+    def partial_update_sync(
+        self,
+        record_id: Any,
+        values: Any = None,
+        *,
+        mode: str = "set",
+        returning: Optional[str] = "after",
+        hydrate: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        """Apply a partial update (SET / MERGE / CONTENT / PATCH) to a bound record ID synchronously."""
+        sql, params = self._prepare_partial_update_payload(
+            record_id, values, mode=mode, returning=returning, **kwargs
+        )
+        raw = self.connection.client.query(sql, params)
+        return self._hydrate_action_result(raw, returning=returning, hydrate=hydrate)
 
     def get(
         self, dereference: bool = False, allow_none: bool = False, **kwargs: Any
@@ -1600,16 +2152,17 @@ class QuerySet(BaseQuerySet):
                 self._format_record_id(id_val) for id_val in self._bulk_id_selection
             ]
             update_query = (
-                f"UPDATE {', '.join(record_ids)}"
+                f"UPDATE {', '.join(escape_record_id_str(str(r)) for r in record_ids)}"
                 f" SET {', '.join(f'{k} = {escape_literal(v)}' for k, v in kwargs.items())}"
             )
             if returning in ("before", "after", "diff"):
                 update_query += f" RETURN {returning.upper()}"
 
-            result = await self.connection.client.query(update_query)
-            if not result:
+            result = await self._exec_query_async(update_query)
+            rows = _normalize_query_result(result)
+            if not rows:
                 return []
-            # Fall through to standard result handling below
+            return [self.document_class.from_db(doc) for doc in rows]
         elif self._id_range_selection:
             # For range operations, use subquery with direct record access
             optimized_query = self._build_direct_record_query()
@@ -1619,7 +2172,7 @@ class QuerySet(BaseQuerySet):
                 if returning in ("before", "after", "diff"):
                     update_query += f" RETURN {returning.upper()}"
 
-                result = await self.connection.client.query(update_query)
+                result = await self._exec_query_async(update_query)
 
                 rows = _normalize_query_result(result)
                 if not rows:
@@ -1627,7 +2180,8 @@ class QuerySet(BaseQuerySet):
                 return [self.document_class.from_db(doc) for doc in rows]
 
         # Fall back to regular update query
-        update_query = f"UPDATE {self.document_class._get_collection_name()}"
+        collection = self.document_class._get_collection_name()
+        update_query = f"UPDATE {escape_identifier(str(collection))}"
 
         update_query += (
             f" SET {', '.join(f'{k} = {escape_literal(v)}' for k, v in kwargs.items())}"
@@ -1640,7 +2194,7 @@ class QuerySet(BaseQuerySet):
         if returning in ("before", "after", "diff"):
             update_query += f" RETURN {returning.upper()}"
 
-        result = await self.connection.client.query(update_query)
+        result = await self._exec_query_async(update_query)
 
         rows = _normalize_query_result(result)
         if not rows:
@@ -1667,16 +2221,17 @@ class QuerySet(BaseQuerySet):
                 self._format_record_id(id_val) for id_val in self._bulk_id_selection
             ]
             update_query = (
-                f"UPDATE {', '.join(record_ids)}"
+                f"UPDATE {', '.join(escape_record_id_str(str(r)) for r in record_ids)}"
                 f" SET {', '.join(f'{k} = {escape_literal(v)}' for k, v in kwargs.items())}"
             )
             if returning in ("before", "after", "diff"):
                 update_query += f" RETURN {returning.upper()}"
 
-            result = self.connection.client.query(update_query)
-            if not result:
+            result = self._exec_query_sync(update_query)
+            rows = _normalize_query_result(result)
+            if not rows:
                 return []
-            # Fall through to standard result handling below
+            return [self.document_class.from_db(doc) for doc in rows]
         elif self._id_range_selection:
             # For range operations, use subquery with direct record access
             optimized_query = self._build_direct_record_query()
@@ -1686,7 +2241,7 @@ class QuerySet(BaseQuerySet):
                 if returning in ("before", "after", "diff"):
                     update_query += f" RETURN {returning.upper()}"
 
-                result = self.connection.client.query(update_query)
+                result = self._exec_query_sync(update_query)
 
                 rows = _normalize_query_result(result)
                 if not rows:
@@ -1694,7 +2249,8 @@ class QuerySet(BaseQuerySet):
                 return [self.document_class.from_db(doc) for doc in rows]
 
         # Fall back to regular update query
-        update_query = f"UPDATE {self.document_class._get_collection_name()}"
+        collection = self.document_class._get_collection_name()
+        update_query = f"UPDATE {escape_identifier(str(collection))}"
 
         update_query += (
             f" SET {', '.join(f'{k} = {escape_literal(v)}' for k, v in kwargs.items())}"
@@ -1704,7 +2260,10 @@ class QuerySet(BaseQuerySet):
             conditions = self._build_conditions()
             update_query += f" WHERE {' AND '.join(conditions)}"
 
-        result = self.connection.client.query(update_query)
+        if returning in ("before", "after", "diff"):
+            update_query += f" RETURN {returning.upper()}"
+
+        result = self._exec_query_sync(update_query)
 
         rows = _normalize_query_result(result)
         if not rows:
@@ -1740,7 +2299,7 @@ class QuerySet(BaseQuerySet):
             record_ids = [
                 self._format_record_id(id_val) for id_val in self._bulk_id_selection
             ]
-            query = f"DELETE {', '.join(record_ids)}"
+            query = f"DELETE {', '.join(escape_record_id_str(str(r)) for r in record_ids)}"
         elif self._id_range_selection and (
             optimized_query := self._build_direct_record_query()
         ):
@@ -1748,7 +2307,7 @@ class QuerySet(BaseQuerySet):
             subquery = optimized_query.replace("SELECT *", "SELECT id")
             query = f"DELETE ({subquery})"
         else:
-            query = f"DELETE FROM {self.document_class._get_collection_name()}"
+            query = f"DELETE FROM {escape_identifier(str(self.document_class._get_collection_name()))}"
             if self.query_parts:
                 conditions = self._build_conditions()
                 query += f" WHERE {' AND '.join(conditions)}"
@@ -1757,7 +2316,7 @@ class QuerySet(BaseQuerySet):
 
     async def _delete_async(self) -> int:
         """Internal async implementation of delete()."""
-        result = await self.connection.client.query(self._build_delete_query())
+        result = await self._exec_query_async(self._build_delete_query())
         return len(_normalize_query_result(result))
 
     def delete_sync(self) -> int:
@@ -1768,7 +2327,7 @@ class QuerySet(BaseQuerySet):
         Returns:
             Number of deleted documents
         """
-        result = self.connection.client.query(self._build_delete_query())
+        result = self._exec_query_sync(self._build_delete_query())
         return len(_normalize_query_result(result))
 
     def bulk_create(
@@ -1963,7 +2522,7 @@ class QuerySet(BaseQuerySet):
         data = serialize_db_safe(data)
 
         # Use UPSERT syntax in a query directly since sync SDK doesn't expose upsert reliably
-        query = f"UPSERT {record_id_str} CONTENT $data"
+        query = f"UPSERT {escape_record_id_str(str(record_id_str))} CONTENT $data"
 
         result = self.connection.client.query(query, {"data": data})
 
@@ -2023,7 +2582,7 @@ class QuerySet(BaseQuerySet):
             data = [serialize_db_safe(d) for d in data]
 
             # Construct optimized bulk insert query
-            query = f"INSERT INTO {collection} $batch;"
+            query = f"INSERT INTO {escape_identifier(str(collection))} $batch;"
 
             # Execute batch insert
             try:
@@ -2075,7 +2634,7 @@ class QuerySet(BaseQuerySet):
         elif full and "EXPLAIN FULL" not in query:
             query = query.replace("EXPLAIN", "EXPLAIN FULL")
 
-        result = await self.connection.client.query(query)
+        result = await self._exec_query_async(query)
         return result[0] if result and result[0] else []
 
     def explain_sync(self, full: bool = False) -> List[Dict[str, Any]]:
@@ -2093,7 +2652,7 @@ class QuerySet(BaseQuerySet):
         elif full and "EXPLAIN FULL" not in query:
             query = query.replace("EXPLAIN", "EXPLAIN FULL")
 
-        result = self.connection.client.query(query)
+        result = self._exec_query_sync(query)
         return result[0] if result and result[0] else []
 
     def suggest_indexes(self) -> List[str]:

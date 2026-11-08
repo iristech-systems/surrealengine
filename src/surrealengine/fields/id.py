@@ -2,6 +2,7 @@ from typing import Any, Optional
 from surrealdb import RecordID
 
 from .base import Field
+from ..surrealql import _strip_identifier_delimiters
 
 class RecordIDField(Field):
     """RecordID field type.
@@ -90,17 +91,25 @@ class RecordIDField(Field):
             return None
 
         if isinstance(value, RecordID):
-            return value
+            tb = str(value.table_name)
+            id_v = value.id
+            tb_inner, _ = _strip_identifier_delimiters(tb)
+            id_inner = _strip_identifier_delimiters(id_v)[0] if isinstance(id_v, str) else id_v
+            return RecordID(tb_inner, id_inner)
         elif isinstance(value, str) and ':' in value:
              table, id_val = value.split(':', 1)
-             return RecordID(table, id_val)
+             tb_inner, _ = _strip_identifier_delimiters(table)
+             id_inner = _strip_identifier_delimiters(id_val)[0] if isinstance(id_val, str) else id_val
+             return RecordID(tb_inner, id_inner)
         elif isinstance(value, (list, tuple)) and len(value) == 2:
             table, id_val = value
-            return RecordID(table, id_val)
+            tb_inner, _ = _strip_identifier_delimiters(str(table))
+            id_inner = _strip_identifier_delimiters(id_val)[0] if isinstance(id_val, str) else id_val
+            return RecordID(tb_inner, id_inner)
 
         return str(value)
 
-    def from_db(self, value: Any) -> Optional[str]:
+    def from_db(self, value: Any) -> Any:
         """Convert database value to Python representation.
 
         This method converts a record ID from the database to a Python representation.
@@ -111,5 +120,11 @@ class RecordIDField(Field):
         Returns:
             The Python representation of the record ID
         """
-        # Record IDs are already in the correct format from the database
+        if isinstance(value, RecordID):
+            tb = str(value.table_name)
+            id_v = value.id
+            tb_inner, _ = _strip_identifier_delimiters(tb)
+            id_inner = _strip_identifier_delimiters(id_v)[0] if isinstance(id_v, str) else id_v
+            if tb_inner != tb or id_inner != id_v:
+                return RecordID(tb_inner, id_inner)
         return value

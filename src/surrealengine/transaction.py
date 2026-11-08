@@ -23,6 +23,7 @@ has executed while the block is running. Consequences:
 """
 
 import logging
+import re
 from contextlib import asynccontextmanager, contextmanager
 from functools import wraps
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar, Union
@@ -37,7 +38,11 @@ from .connection import (
     _current_transaction_connection,
 )
 from .exceptions import TransactionError
-from .surrealql import escape_literal
+from .surrealql import (
+    escape_identifier,
+    escape_literal,
+    escape_record_id_str,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +54,8 @@ _WS_SCHEMES = ("ws://", "wss://")
 #: Statement prefixes that read data. These cannot be buffered, because the
 #: caller needs the result immediately and the batch has not run yet.
 _READ_PREFIXES = ("SELECT", "INFO", "RETURN", "SHOW")
+
+_VAR_REF_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)\b")
 
 
 def supports_native_transactions(url: Optional[str]) -> bool:
@@ -140,28 +147,46 @@ class _NativeTxnClient:
 class _BufferedTxnBase:
     """Shared SurrealQL buffering for embedded/HTTP transactions.
 
-    Mutations are recorded as SurrealQL strings and compiled into a single
-    ``BEGIN ... COMMIT`` batch. All methods here are pure string building — no
-    I/O happens until :meth:`compile` output is dispatched.
+    Mutations are recorded as SurrealQL strings (and namespaced bind parameters,
+    mirroring SDK 3.0.0 ``db.batch()``) and compiled into a single
+    ``BEGIN ... COMMIT`` batch. All methods here are pure statement building — no
+    I/O happens until :meth:`compile` / :meth:`compile_with_vars` output is dispatched.
     """
 
     def __init__(self, original_client: Any) -> None:
         self._original = original_client
         self.queries: List[str] = []
+        self._param_queries: List[str] = []
+        self.variables: Dict[str, Any] = {}
+        self._stmt_index: int = 0
 
     def __getattr__(self, name: str) -> Any:
         """Pass through anything we don't intercept."""
         return getattr(self._original, name)
 
-    def _buffer(self, sql: str) -> None:
-        self.queries.append(_terminate(sql))
+    def _buffer(self, sql: str, param_sql: Optional[str] = None) -> None:
+        terminated = _terminate(sql)
+        self.queries.append(terminated)
+        self._param_queries.append(
+            _terminate(param_sql) if param_sql is not None else terminated
+        )
 
     def compile(self) -> str:
-        """Compile buffered mutations into one atomic batch."""
+        """Compile buffered mutations into one atomic batch (inline literals)."""
         if not self.queries:
             return ""
         statements = "\n".join(self.queries)
         return f"BEGIN TRANSACTION;\n{statements}\nCOMMIT TRANSACTION;"
+
+    def compile_with_vars(self) -> Tuple[str, Dict[str, Any]]:
+        """Compile buffered mutations into one atomic batch with namespaced bind variables."""
+        if not self._param_queries:
+            return "", {}
+        statements = "\n".join(self._param_queries)
+        return (
+            f"BEGIN TRANSACTION;\n{statements}\nCOMMIT TRANSACTION;",
+            dict(self.variables),
+        )
 
     # -- statement builders -------------------------------------------------
 
@@ -176,37 +201,106 @@ class _BufferedTxnBase:
                 "Use a ws:// or wss:// connection for interactive transactions, "
                 "or move the read outside the transaction block."
             )
-        self._buffer(_substitute_vars(sql, variables))
+        inline_sql = _substitute_vars(sql, variables)
+        if variables:
+            idx = self._stmt_index
+            self._stmt_index += 1
+            prefix = f"__b{idx}_"
+            for k, v in variables.items():
+                self.variables[f"{prefix}{k}"] = v
+
+            def _rewrite_var(match: re.Match) -> str:
+                name = match.group(1)
+                if name in variables:
+                    return f"${prefix}{name}"
+                return match.group(0)
+
+            param_sql = _VAR_REF_RE.sub(_rewrite_var, sql)
+            self._buffer(inline_sql, param_sql=param_sql)
+        else:
+            self._buffer(inline_sql)
         return [[]]
+
+    def _plan_select(self, record: Any) -> Any:
+        raise TransactionError(
+            "Reads (select) are not supported inside a transaction on this connection "
+            f"({self._describe_transport()}). The transaction is buffered and "
+            "dispatched on exit, so select("
+            f"{record!r}) cannot see writes made in the same block. "
+            "Use a ws:// or wss:// connection for interactive transactions, "
+            "or move the read outside the transaction block."
+        )
 
     def _plan_create(self, table: Any, data: Any) -> Dict[str, Any]:
         record = data.get("id") if isinstance(data, dict) else None
         if record is None:
-            record = _new_record_id(str(table))
+            if isinstance(table, RecordID) or (
+                isinstance(table, str) and ":" in table
+            ):
+                record = table
+            else:
+                record = _new_record_id(str(table))
+        elif (
+            not isinstance(record, RecordID)
+            and ":" not in str(record)
+            and not isinstance(table, RecordID)
+            and ":" not in str(table)
+        ):
+            record = RecordID(str(table), record)
 
+        target = escape_record_id_str(record)
         if not isinstance(data, dict):
-            self._buffer(f"CREATE {escape_literal(record)} CONTENT {escape_literal(data)}")
+            self._buffer(f"CREATE {target} CONTENT {escape_literal(data)}")
             return {"id": record}
 
         # SurrealDB rejects `id` inside a CONTENT clause when the record is
         # already addressed explicitly, so send the body without it...
         body = {k: v for k, v in data.items() if k != "id"}
-        self._buffer(f"CREATE {escape_literal(record)} CONTENT {escape_literal(body)}")
+        self._buffer(f"CREATE {target} CONTENT {escape_literal(body)}")
         # ...but hand the caller the full record, mirroring the SDK.
         return {**body, "id": record}
 
     def _plan_upsert(self, record: Any, data: Any) -> Dict[str, Any]:
+        target = escape_record_id_str(record)
         if not isinstance(data, dict):
-            self._buffer(f"UPSERT {escape_literal(record)} CONTENT {escape_literal(data)}")
+            self._buffer(f"UPSERT {target} CONTENT {escape_literal(data)}")
             return {"id": record}
 
         body = {k: v for k, v in data.items() if k != "id"}
-        self._buffer(f"UPSERT {escape_literal(record)} CONTENT {escape_literal(body)}")
+        self._buffer(f"UPSERT {target} CONTENT {escape_literal(body)}")
         return {**body, "id": record}
 
-    def _plan_insert(self, table: Any, data: Any) -> List[Any]:
-        self._buffer(f"INSERT INTO {table} {escape_literal(data)}")
+    def _plan_insert(
+        self, table: Any, data: Any, relation: bool = False
+    ) -> List[Any]:
+        rel_kw = " RELATION" if relation else ""
+        self._buffer(
+            f"INSERT{rel_kw} INTO {escape_identifier(str(table))} {escape_literal(data)}"
+        )
         return data if isinstance(data, list) else [data]
+
+    def _plan_relate(
+        self, from_: Any, edge: Any, to: Any, data: Any = None
+    ) -> Dict[str, Any]:
+        from_sql = escape_record_id_str(from_)
+        edge_sql = escape_identifier(str(edge))
+        to_sql = escape_record_id_str(to)
+        record = data.get("id") if isinstance(data, dict) else None
+        if record is None:
+            record = _new_record_id(str(edge))
+        if data is None:
+            self._buffer(f"RELATE {from_sql}->{edge_sql}->{to_sql}")
+            return {"id": record, "in": from_, "out": to}
+        if isinstance(data, dict):
+            body = {k: v for k, v in data.items() if k != "id"}
+            self._buffer(
+                f"RELATE {from_sql}->{edge_sql}->{to_sql} CONTENT {escape_literal(body)}"
+            )
+            return {**body, "id": record, "in": from_, "out": to}
+        self._buffer(
+            f"RELATE {from_sql}->{edge_sql}->{to_sql} CONTENT {escape_literal(data)}"
+        )
+        return {"id": record, "in": from_, "out": to}
 
     def _plan_merge(self, record: Any, data: Any) -> Dict[str, Any]:
         body = (
@@ -214,7 +308,7 @@ class _BufferedTxnBase:
             if isinstance(data, dict)
             else data
         )
-        self._buffer(f"UPDATE {escape_literal(record)} MERGE {escape_literal(body)}")
+        self._buffer(f"UPDATE {escape_record_id_str(record)} MERGE {escape_literal(body)}")
         merged = dict(body) if isinstance(body, dict) else {}
         merged["id"] = record
         return merged
@@ -225,17 +319,17 @@ class _BufferedTxnBase:
             if isinstance(data, dict)
             else data
         )
-        self._buffer(f"UPDATE {escape_literal(record)} CONTENT {escape_literal(body)}")
+        self._buffer(f"UPDATE {escape_record_id_str(record)} CONTENT {escape_literal(body)}")
         content = dict(body) if isinstance(body, dict) else {}
         content["id"] = record
         return content
 
     def _plan_patch(self, record: Any, data: Any) -> Dict[str, Any]:
-        self._buffer(f"UPDATE {escape_literal(record)} PATCH {escape_literal(data)}")
+        self._buffer(f"UPDATE {escape_record_id_str(record)} PATCH {escape_literal(data)}")
         return {"id": record}
 
     def _plan_delete(self, record: Any) -> Dict[str, Any]:
-        self._buffer(f"DELETE {escape_literal(record)}")
+        self._buffer(f"DELETE {escape_record_id_str(record)}")
         return {"id": record}
 
     def _describe_transport(self) -> str:
@@ -262,6 +356,34 @@ class _AsyncBufferedCrudBuilder:
         return self._txn._plan_content(self._record, data)
 
 
+class _AsyncBufferedRelateBuilder:
+    """Async stand-in for the SDK ``relate()`` builder inside a buffered transaction."""
+
+    def __init__(
+        self,
+        txn: "_AsyncBufferedTxnClient",
+        from_: Any,
+        edge: Any,
+        to: Any,
+        data: Any = None,
+    ) -> None:
+        self._txn = txn
+        self._from = from_
+        self._edge = edge
+        self._to = to
+        self._data = data
+
+    def content(self, data: Any) -> "_AsyncBufferedRelateBuilder":
+        self._data = data
+        return self
+
+    async def _execute(self) -> Dict[str, Any]:
+        return self._txn._plan_relate(self._from, self._edge, self._to, self._data)
+
+    def __await__(self):
+        return self._execute().__await__()
+
+
 class _SyncBufferedCrudBuilder:
     """Sync stand-in for the SDK CRUD builder inside a buffered transaction."""
 
@@ -282,11 +404,36 @@ class _SyncBufferedCrudBuilder:
         return self._txn._plan_content(self._record, data)
 
 
+class _SyncBufferedRelateBuilder:
+    """Sync stand-in for the SDK ``relate()`` builder inside a buffered transaction."""
+
+    def __init__(
+        self,
+        txn: "_SyncBufferedTxnClient",
+        from_: Any,
+        edge: Any,
+        to: Any,
+    ) -> None:
+        self._txn = txn
+        self._from = from_
+        self._edge = edge
+        self._to = to
+
+    def content(self, data: Any) -> Dict[str, Any]:
+        return self._txn._plan_relate(self._from, self._edge, self._to, data)
+
+    def execute(self) -> Dict[str, Any]:
+        return self._txn._plan_relate(self._from, self._edge, self._to, None)
+
+
 class _AsyncBufferedTxnClient(_BufferedTxnBase):
     """Async write-behind client used for embedded/HTTP transactions."""
 
     async def query(self, sql: str, vars: Optional[Dict] = None) -> Any:
         return self._plan_query(sql, vars)
+
+    def select(self, record: Any, *args: Any, **kwargs: Any) -> Any:
+        self._plan_select(record)
 
     async def create(self, table: Any, data: Any = None) -> Any:
         return self._plan_create(table, data)
@@ -294,8 +441,10 @@ class _AsyncBufferedTxnClient(_BufferedTxnBase):
     async def upsert(self, record: Any, data: Any = None) -> Any:
         return self._plan_upsert(record, data)
 
-    async def insert(self, table: Any, data: Any = None) -> Any:
-        return self._plan_insert(table, data)
+    async def insert(
+        self, table: Any, data: Any = None, *, relation: bool = False
+    ) -> Any:
+        return self._plan_insert(table, data, relation=relation)
 
     async def delete(self, record: Any) -> Any:
         return self._plan_delete(record)
@@ -306,6 +455,12 @@ class _AsyncBufferedTxnClient(_BufferedTxnBase):
             return self._plan_content(record, data)
         return _AsyncBufferedCrudBuilder(self, record)
 
+    def relate(
+        self, from_: Any, edge: Any, to: Any, data: Any = None
+    ) -> _AsyncBufferedRelateBuilder:
+        """Return an awaitable/chainable builder, mirroring SDK 3.0.0 ``relate()``."""
+        return _AsyncBufferedRelateBuilder(self, from_, edge, to, data)
+
 
 class _SyncBufferedTxnClient(_BufferedTxnBase):
     """Sync write-behind client used for embedded/HTTP transactions."""
@@ -313,14 +468,19 @@ class _SyncBufferedTxnClient(_BufferedTxnBase):
     def query(self, sql: str, vars: Optional[Dict] = None) -> Any:
         return self._plan_query(sql, vars)
 
+    def select(self, record: Any, *args: Any, **kwargs: Any) -> Any:
+        return self._plan_select(record)
+
     def create(self, table: Any, data: Any = None) -> Any:
         return self._plan_create(table, data)
 
     def upsert(self, record: Any, data: Any = None) -> Any:
         return self._plan_upsert(record, data)
 
-    def insert(self, table: Any, data: Any = None) -> Any:
-        return self._plan_insert(table, data)
+    def insert(
+        self, table: Any, data: Any = None, *, relation: bool = False
+    ) -> Any:
+        return self._plan_insert(table, data, relation=relation)
 
     def delete(self, record: Any) -> Any:
         return self._plan_delete(record)
@@ -330,6 +490,12 @@ class _SyncBufferedTxnClient(_BufferedTxnBase):
         if data is not None:
             return self._plan_content(record, data)
         return _SyncBufferedCrudBuilder(self, record)
+
+    def relate(self, from_: Any, edge: Any, to: Any, data: Any = None) -> Any:
+        """Buffer a ``RELATE`` statement (eager when *data* is supplied, builder otherwise)."""
+        if data is not None:
+            return self._plan_relate(from_, edge, to, data)
+        return _SyncBufferedRelateBuilder(self, from_, edge, to)
 
 
 # ---------------------------------------------------------------------------
@@ -401,11 +567,14 @@ async def _buffered_transaction_async(conn: Any):
     try:
         yield conn
 
-        batch_query = proxy.compile()
+        batch_query, batch_vars = proxy.compile_with_vars()
         if batch_query:
             # Restore first so the batch goes out on the real client.
             conn.client = original_client
-            await original_client.query(batch_query)
+            if batch_vars:
+                await original_client.query(batch_query, batch_vars)
+            else:
+                await original_client.query(batch_query)
     finally:
         conn.client = original_client
         if token:
@@ -471,10 +640,13 @@ def _buffered_transaction_sync(conn: Any):
     try:
         yield conn
 
-        batch_query = proxy.compile()
+        batch_query, batch_vars = proxy.compile_with_vars()
         if batch_query:
             conn.client = original_client
-            original_client.query(batch_query)
+            if batch_vars:
+                original_client.query(batch_query, batch_vars)
+            else:
+                original_client.query(batch_query)
     finally:
         conn.client = original_client
 

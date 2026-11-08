@@ -29,10 +29,11 @@ Usage::
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 from .connection import ConnectionRegistry
+from .surrealql import escape_identifier
 from .context import get_active_connection
 from .exceptions import OperationError
 
@@ -137,7 +138,10 @@ class Table:
             elif not type_str.startswith("object"):
                 type_str = f"object FLEXIBLE"
 
-        stmt = f"DEFINE FIELD {field.name} ON {table_name} TYPE {type_str}"
+        overwrite_kw = "OVERWRITE " if field.name.endswith(".*") else ""
+        escaped_table = escape_identifier(table_name)
+        escaped_table = escape_identifier(table_name)
+        stmt = f"DEFINE FIELD {overwrite_kw}{field.name} ON {escaped_table} TYPE {type_str}"
 
         # Build ASSERT expressions
         exprs: List[str] = []
@@ -206,6 +210,8 @@ class Table:
                     name=full_name,
                     type=sub.type,
                     required=sub.required,
+                    default=sub.default,
+                    default_literal=sub.default_literal,
                     min_length=sub.min_length,
                     max_length=sub.max_length,
                     regex_pattern=sub.regex_pattern,
@@ -213,7 +219,11 @@ class Table:
                     min_value=sub.min_value,
                     max_value=sub.max_value,
                     assert_expr=sub.assert_expr,
+                    computed=sub.computed,
                     comment=sub.comment,
+                    is_set=sub.is_set,
+                    reference=sub.reference,
+                    flexible=sub.flexible,
                     embedded_fields=sub.embedded_fields,
                 )
                 stmts.extend(Table._build_field_sql_recursive(table_name, sub_fd))
@@ -223,7 +233,8 @@ class Table:
     def _build_index_sql(table_name: str, index: IndexDef) -> str:
         """Build a ``DEFINE INDEX`` statement from an IndexDef."""
         fields_str = ", ".join(index.fields)
-        stmt = f"DEFINE INDEX {index.name} ON {table_name} FIELDS {fields_str}"
+        escaped_table = escape_identifier(table_name)
+        stmt = f"DEFINE INDEX {index.name} ON {escaped_table} FIELDS {fields_str}"
 
         if index.unique:
             stmt += " UNIQUE"
@@ -276,7 +287,9 @@ class Table:
             return f"DEFINE TABLE {modifier}{name} AS {as_select}"
 
         schema_type = "SCHEMAFULL" if schemafull else "SCHEMALESS"
-        stmt = f"DEFINE TABLE {name} "
+        # Escape table name to avoid subtraction parsing of hyphenated identifiers
+        escaped_name = escape_identifier(name)
+        stmt = f"DEFINE TABLE {escaped_name} "
         if relation:
             stmt += "TYPE RELATION "
         stmt += schema_type

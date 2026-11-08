@@ -5,6 +5,8 @@ try:
 except ImportError:
     RecordID = Any
 
+from ..surrealql import escape_identifier, escape_record_id_str
+
 
 class RelationQuerySet:
     """Query set specifically for graph relations.
@@ -58,9 +60,9 @@ class RelationQuerySet:
             raise ValueError(f"Cannot create relation to unsaved {to_class.__name__}")
 
         # Handle both string and RecordID types for IDs.
-        # to_record_id() strips angle-bracket wrapping (digit-leading ids are
+        # to_record_id() strips identifier quoting (digit-leading ids are
         # bracketed by str(RecordID)), preventing invalid double-escaped ids
-        # like 'table:⟨⟨4abc\⟩⟩' in the generated RELATE statement.
+        # like 'table:`4``abc`' in the generated RELATE statement.
         from ..utils.parsing import to_record_id
 
         from_record = to_record_id(
@@ -73,7 +75,11 @@ class RelationQuerySet:
             raise ValueError("Relation name must be specified")
 
         # Construct the relation query using the RecordID objects
-        query = f"RELATE {from_record}->{relation}->{to_record}"
+        query = (
+            f"RELATE {escape_record_id_str(from_record)}->"
+            f"{escape_identifier(str(relation))}->"
+            f"{escape_record_id_str(to_record)}"
+        )
 
         # Add attributes if provided
         if attrs:
@@ -153,9 +159,9 @@ class RelationQuerySet:
             raise ValueError(f"Cannot create relation to unsaved {to_class.__name__}")
 
         # Handle both string and RecordID types for IDs.
-        # to_record_id() strips angle-bracket wrapping (digit-leading ids are
+        # to_record_id() strips identifier quoting (digit-leading ids are
         # bracketed by str(RecordID)), preventing invalid double-escaped ids
-        # like 'table:⟨⟨4abc\⟩⟩' in the generated RELATE statement.
+        # like 'table:`4``abc`' in the generated RELATE statement.
         from ..utils.parsing import to_record_id
 
         from_record = to_record_id(
@@ -168,7 +174,11 @@ class RelationQuerySet:
             raise ValueError("Relation name must be specified")
 
         # Construct the relation query using the RecordID objects
-        query = f"RELATE {from_record}->{relation}->{to_record}"
+        query = (
+            f"RELATE {escape_record_id_str(from_record)}->"
+            f"{escape_identifier(str(relation))}->"
+            f"{escape_record_id_str(to_record)}"
+        )
 
         # Add attributes if provided
         if attrs:
@@ -255,10 +265,17 @@ class RelationQuerySet:
         if target_document:
             # When we want to get the target documents
             target_collection = target_document._get_collection_name()
-            query = f"SELECT ->{relation}->{target_collection} FROM {from_id}"
+            query = (
+                f"SELECT ->{escape_identifier(str(relation))}->"
+                f"{escape_identifier(str(target_collection))} FROM "
+                f"{escape_record_id_str(str(from_id))}"
+            )
         else:
             # When we just want the relations
-            query = f"SELECT id, ->{relation}->? as related FROM {from_id}"
+            query = (
+                f"SELECT id, ->{escape_identifier(str(relation))}->? as related "
+                f"FROM {escape_record_id_str(str(from_id))}"
+            )
 
         # Add additional filters if provided
         if filters:
@@ -315,10 +332,17 @@ class RelationQuerySet:
         if target_document:
             # When we want to get the target documents
             target_collection = target_document._get_collection_name()
-            query = f"SELECT ->{relation}->{target_collection} FROM {from_id}"
+            query = (
+                f"SELECT ->{escape_identifier(str(relation))}->"
+                f"{escape_identifier(str(target_collection))} FROM "
+                f"{escape_record_id_str(str(from_id))}"
+            )
         else:
             # When we just want the relations
-            query = f"SELECT id, ->{relation}->? as related FROM {from_id}"
+            query = (
+                f"SELECT id, ->{escape_identifier(str(relation))}->? as related "
+                f"FROM {escape_record_id_str(str(from_id))}"
+            )
 
         # Add additional filters if provided
         if filters:
@@ -369,17 +393,27 @@ class RelationQuerySet:
         if isinstance(from_instance.id, RecordID):
             from_id = str(from_instance.id)
         else:
-            from_id = f"{self.from_document._get_collection_name()}:{from_instance.id}"
+            from_id = (
+                str(from_instance.id)
+                if ":" in str(from_instance.id)
+                else f"{self.from_document._get_collection_name()}:{from_instance.id}"
+            )
 
         to_class = to_instance.__class__
         if isinstance(to_instance.id, RecordID):
             to_id = str(to_instance.id)
         else:
-            to_id = f"{to_class._get_collection_name()}:{to_instance.id}"
+            to_id = (
+                str(to_instance.id)
+                if ":" in str(to_instance.id)
+                else f"{to_class._get_collection_name()}:{to_instance.id}"
+            )
 
         # Query the relation first
-        from ..surrealql import escape_literal
-        relation_query = f"SELECT id FROM {relation} WHERE in = {escape_literal(from_id)} AND out = {escape_literal(to_id)}"
+        relation_query = (
+            f"SELECT id FROM {escape_identifier(str(relation))} WHERE "
+            f"in = {escape_record_id_str(str(from_id))} AND out = {escape_record_id_str(str(to_id))}"
+        )
         relation_result = await self.connection.client.query(relation_query)
 
         if not relation_result or not relation_result[0]:
@@ -387,7 +421,7 @@ class RelationQuerySet:
 
         # Get relation ID and update
         relation_id = relation_result[0][0]['id']
-        update_query = f"UPDATE {relation_id} SET"
+        update_query = f"UPDATE {escape_record_id_str(str(relation_id))} SET"
 
         # Add attributes
         updates = []
@@ -432,17 +466,27 @@ class RelationQuerySet:
         if isinstance(from_instance.id, RecordID):
             from_id = str(from_instance.id)
         else:
-            from_id = f"{self.from_document._get_collection_name()}:{from_instance.id}"
+            from_id = (
+                str(from_instance.id)
+                if ":" in str(from_instance.id)
+                else f"{self.from_document._get_collection_name()}:{from_instance.id}"
+            )
 
         to_class = to_instance.__class__
         if isinstance(to_instance.id, RecordID):
             to_id = str(to_instance.id)
         else:
-            to_id = f"{to_class._get_collection_name()}:{to_instance.id}"
+            to_id = (
+                str(to_instance.id)
+                if ":" in str(to_instance.id)
+                else f"{to_class._get_collection_name()}:{to_instance.id}"
+            )
 
         # Query the relation first
-        from ..surrealql import escape_literal
-        relation_query = f"SELECT id FROM {relation} WHERE in = {escape_literal(from_id)} AND out = {escape_literal(to_id)}"
+        relation_query = (
+            f"SELECT id FROM {escape_identifier(str(relation))} WHERE "
+            f"in = {escape_record_id_str(str(from_id))} AND out = {escape_record_id_str(str(to_id))}"
+        )
         relation_result = self.connection.client.query(relation_query)
 
         if not relation_result or not relation_result[0]:
@@ -450,7 +494,7 @@ class RelationQuerySet:
 
         # Get relation ID and update
         relation_id = relation_result[0][0]['id']
-        update_query = f"UPDATE {relation_id} SET"
+        update_query = f"UPDATE {escape_record_id_str(str(relation_id))} SET"
 
         # Add attributes
         updates = []
@@ -495,7 +539,11 @@ class RelationQuerySet:
         if isinstance(from_instance.id, RecordID):
             from_id = str(from_instance.id)
         else:
-            from_id = f"{self.from_document._get_collection_name()}:{from_instance.id}"
+            from_id = (
+                str(from_instance.id)
+                if ":" in str(from_instance.id)
+                else f"{self.from_document._get_collection_name()}:{from_instance.id}"
+            )
 
         # Construct the delete query
         if to_instance:
@@ -507,15 +555,23 @@ class RelationQuerySet:
             if isinstance(to_instance.id, RecordID):
                 to_id = str(to_instance.id)
             else:
-                to_id = f"{to_class._get_collection_name()}:{to_instance.id}"
+                to_id = (
+                    str(to_instance.id)
+                    if ":" in str(to_instance.id)
+                    else f"{to_class._get_collection_name()}:{to_instance.id}"
+                )
 
             # Delete specific relation
-            from ..surrealql import escape_literal
-            query = f"DELETE FROM {relation} WHERE in = {escape_literal(from_id)} AND out = {escape_literal(to_id)}"
+            query = (
+                f"DELETE FROM {escape_identifier(str(relation))} WHERE "
+                f"in = {escape_record_id_str(str(from_id))} AND out = {escape_record_id_str(str(to_id))}"
+            )
         else:
             # Delete all relations from this instance
-            from ..surrealql import escape_literal
-            query = f"DELETE FROM {relation} WHERE in = {escape_literal(from_id)}"
+            query = (
+                f"DELETE FROM {escape_identifier(str(relation))} WHERE "
+                f"in = {escape_record_id_str(str(from_id))}"
+            )
 
         result = await self.connection.client.query(query)
 
@@ -552,7 +608,11 @@ class RelationQuerySet:
         if isinstance(from_instance.id, RecordID):
             from_id = str(from_instance.id)
         else:
-            from_id = f"{self.from_document._get_collection_name()}:{from_instance.id}"
+            from_id = (
+                str(from_instance.id)
+                if ":" in str(from_instance.id)
+                else f"{self.from_document._get_collection_name()}:{from_instance.id}"
+            )
 
         # Construct the delete query
         if to_instance:
@@ -564,15 +624,23 @@ class RelationQuerySet:
             if isinstance(to_instance.id, RecordID):
                 to_id = str(to_instance.id)
             else:
-                to_id = f"{to_class._get_collection_name()}:{to_instance.id}"
+                to_id = (
+                    str(to_instance.id)
+                    if ":" in str(to_instance.id)
+                    else f"{to_class._get_collection_name()}:{to_instance.id}"
+                )
 
             # Delete specific relation
-            from ..surrealql import escape_literal
-            query = f"DELETE FROM {relation} WHERE in = {escape_literal(from_id)} AND out = {escape_literal(to_id)}"
+            query = (
+                f"DELETE FROM {escape_identifier(str(relation))} WHERE "
+                f"in = {escape_record_id_str(str(from_id))} AND out = {escape_record_id_str(str(to_id))}"
+            )
         else:
             # Delete all relations from this instance
-            from ..surrealql import escape_literal
-            query = f"DELETE FROM {relation} WHERE in = {escape_literal(from_id)}"
+            query = (
+                f"DELETE FROM {escape_identifier(str(relation))} WHERE "
+                f"in = {escape_record_id_str(str(from_id))}"
+            )
 
         result = self.connection.client.query(query)
 
@@ -580,3 +648,117 @@ class RelationQuerySet:
             return len(result[0])
 
         return 0
+
+    def _resolve_endpoint_rid(self, instance_or_id: Any, default_table: Optional[str] = None) -> str:
+        """Resolve a Document instance, RecordID, or string into an escaped record-id literal."""
+        from ..surrealql import resolve_record_target
+
+        if hasattr(instance_or_id, "_data") and not isinstance(instance_or_id, RecordID):
+            rid = getattr(instance_or_id, "id", None)
+            if not rid:
+                raise ValueError(
+                    f"Cannot query relation for unsaved {instance_or_id.__class__.__name__}"
+                )
+            tbl = instance_or_id.__class__._get_collection_name()
+            return resolve_record_target(rid, table_name=tbl)
+        return resolve_record_target(instance_or_id, table_name=default_table)
+
+    async def exists(
+        self,
+        from_instance: Any = None,
+        to_instance: Any = None,
+        **attrs: Any,
+    ) -> bool:
+        """Check whether an edge exists in this relation asynchronously."""
+        edge = await self.get_edge(from_instance=from_instance, to_instance=to_instance, **attrs)
+        return edge is not None
+
+    def exists_sync(
+        self,
+        from_instance: Any = None,
+        to_instance: Any = None,
+        **attrs: Any,
+    ) -> bool:
+        """Check whether an edge exists in this relation synchronously."""
+        edge = self.get_edge_sync(from_instance=from_instance, to_instance=to_instance, **attrs)
+        return edge is not None
+
+    async def get_edge(
+        self,
+        from_instance: Any = None,
+        to_instance: Any = None,
+        **attrs: Any,
+    ) -> Optional[Any]:
+        """Return the first matching edge dict in this relation asynchronously, or None."""
+        relation = self.relation
+        if not relation:
+            raise ValueError("Relation name must be specified")
+
+        default_table = (
+            self.from_document._get_collection_name()
+            if self.from_document and hasattr(self.from_document, "_get_collection_name")
+            else None
+        )
+        conditions = []
+        if from_instance is not None:
+            from_sql = self._resolve_endpoint_rid(from_instance, default_table=default_table)
+            conditions.append(f"in = {from_sql}")
+        if to_instance is not None:
+            to_sql = self._resolve_endpoint_rid(to_instance, default_table=default_table)
+            conditions.append(f"out = {to_sql}")
+        if attrs:
+            from ..surrealql import escape_literal
+
+            for k, v in attrs.items():
+                conditions.append(f"{escape_identifier(str(k))} = {escape_literal(v)}")
+
+        where_sql = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+        query = f"SELECT * FROM {escape_identifier(str(relation))}{where_sql} LIMIT 1"
+        result = await self.connection.client.query(query)
+        if result and isinstance(result, list):
+            first = result[0]
+            if isinstance(first, list):
+                return first[0] if first else None
+            if isinstance(first, dict):
+                return first
+        return None
+
+    def get_edge_sync(
+        self,
+        from_instance: Any = None,
+        to_instance: Any = None,
+        **attrs: Any,
+    ) -> Optional[Any]:
+        """Return the first matching edge dict in this relation synchronously, or None."""
+        relation = self.relation
+        if not relation:
+            raise ValueError("Relation name must be specified")
+
+        default_table = (
+            self.from_document._get_collection_name()
+            if self.from_document and hasattr(self.from_document, "_get_collection_name")
+            else None
+        )
+        conditions = []
+        if from_instance is not None:
+            from_sql = self._resolve_endpoint_rid(from_instance, default_table=default_table)
+            conditions.append(f"in = {from_sql}")
+        if to_instance is not None:
+            to_sql = self._resolve_endpoint_rid(to_instance, default_table=default_table)
+            conditions.append(f"out = {to_sql}")
+        if attrs:
+            from ..surrealql import escape_literal
+
+            for k, v in attrs.items():
+                conditions.append(f"{escape_identifier(str(k))} = {escape_literal(v)}")
+
+        where_sql = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+        query = f"SELECT * FROM {escape_identifier(str(relation))}{where_sql} LIMIT 1"
+        result = self.connection.client.query(query)
+        if result and isinstance(result, list):
+            first = result[0]
+            if isinstance(first, list):
+                return first[0] if first else None
+            if isinstance(first, dict):
+                return first
+        return None
